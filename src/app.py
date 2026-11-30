@@ -74,6 +74,8 @@ from src.services.index_service import IndexService
 from src.services.media_service import MediaService
 from src.services.chatgpt_ocr_service import ChatGptOcrService
 from src.services.chatgpt_ai_service import ChatGptAiService
+from src.services.agent.agent_client import AgentClient
+from src.services.agent.poc import run_agent_function_poc
 from src.services.groq_transcription_service import GroqTranscriptionService
 from src.services.secretary_service import SecretaryService
 from src.services.link_service import LinkService
@@ -1960,6 +1962,34 @@ async def status_command_handler(message: Message):
     if item_count == 0:
         text += "\n\nЕсли архив раньше был непустым, ответь командой /restore на последнее сообщение с резервной копией."
     await render_menu_panel(message, text, reply_markup=main_menu_keyboard())
+
+
+@dp.message(Command("agentpoc"))
+async def agent_function_poc_handler(message: Message):
+    if (
+        message.chat.type != "private"
+        or message.from_user is None
+        or settings.secretary_owner_user_id <= 0
+        or message.from_user.id != settings.secretary_owner_user_id
+    ):
+        return
+    if not settings.secretary_agent_poc_enabled:
+        await message.answer("PoC выключен. Включи SECRETARY_AGENT_POC_ENABLED в Render Environment.")
+        return
+    if not settings.chatgpt_agent_url or not settings.chatgpt_agent_token:
+        await message.answer("Не заданы CHATGPT_AGENT_URL и CHATGPT_AGENT_TOKEN в Render Environment.")
+        return
+
+    progress = await message.answer("Проверяю полный SIWC Function Calling цикл. Это может занять до нескольких минут…")
+    try:
+        client = AgentClient(settings.chatgpt_agent_url, settings.chatgpt_agent_token)
+        final_text = await run_agent_function_poc(client, settings.secretary_owner_user_id)
+    except Exception as exc:
+        logging.error("SIWC function-calling PoC failed (%s)", type(exc).__name__)
+        await progress.edit_text(f"❌ PoC не прошёл ({type(exc).__name__}). Подробности смотри в Render Logs.")
+        return
+
+    await progress.edit_text(f"✅ SIWC Function Calling работает: функция вызвана один раз, результат возвращён модели.\n\n{final_text[:2500]}")
 
 
 @dp.message(Command("backup"))

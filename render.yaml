@@ -25,6 +25,8 @@ services:
         sync: false
       - key: CHATGPT_AGENT_TOKEN
         sync: false
+      - key: SECRETARY_AGENT_POC_ENABLED
+        value: "0"
       - key: RENDER_FREE_MODE
         value: "1"
       - key: ENABLE_FILE_LOG
