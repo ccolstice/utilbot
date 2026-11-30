@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
@@ -55,6 +56,8 @@ class Settings:
     chatgpt_ocr_token: str
     chatgpt_ai_url: str
     chatgpt_ai_token: str
+    chatgpt_agent_url: str
+    chatgpt_agent_token: str
     groq_api_key: str
 
 
@@ -78,6 +81,8 @@ def get_settings() -> Settings:
     chatgpt_ocr_token = os.getenv("CHATGPT_OCR_TOKEN", "").strip()
     chatgpt_ai_url = os.getenv("CHATGPT_AI_URL", "").strip().rstrip("/")
     chatgpt_ai_token = os.getenv("CHATGPT_AI_TOKEN", "").strip()
+    chatgpt_agent_url = os.getenv("CHATGPT_AGENT_URL", "").strip().rstrip("/")
+    chatgpt_agent_token = os.getenv("CHATGPT_AGENT_TOKEN", "").strip()
     groq_api_key = os.getenv("GROQ_API_KEY", "").strip()
     if bool(chatgpt_ocr_url) != bool(chatgpt_ocr_token):
         raise RuntimeError("Set both CHATGPT_OCR_URL and CHATGPT_OCR_TOKEN to enable OCR.")
@@ -87,6 +92,13 @@ def get_settings() -> Settings:
         raise RuntimeError("Set both CHATGPT_AI_URL and CHATGPT_AI_TOKEN to enable AI processing.")
     if chatgpt_ai_url and not chatgpt_ai_url.startswith("https://"):
         raise RuntimeError("CHATGPT_AI_URL must use HTTPS.")
+    if bool(chatgpt_agent_url) != bool(chatgpt_agent_token):
+        raise RuntimeError("Set both CHATGPT_AGENT_URL and CHATGPT_AGENT_TOKEN to enable the Secretary Agent.")
+    if chatgpt_agent_url:
+        parsed_agent_url = urlsplit(chatgpt_agent_url)
+        local_http = parsed_agent_url.scheme == "http" and parsed_agent_url.hostname in {"127.0.0.1", "localhost", "::1"}
+        if parsed_agent_url.username or parsed_agent_url.password or not parsed_agent_url.hostname or (parsed_agent_url.scheme != "https" and not local_http):
+            raise RuntimeError("CHATGPT_AGENT_URL must use HTTPS except for local loopback testing.")
 
     if render_free_mode and not allowed_user_ids and not owner_user_ids:
         raise RuntimeError(
@@ -110,5 +122,7 @@ def get_settings() -> Settings:
         chatgpt_ocr_token=chatgpt_ocr_token,
         chatgpt_ai_url=chatgpt_ai_url,
         chatgpt_ai_token=chatgpt_ai_token,
+        chatgpt_agent_url=chatgpt_agent_url,
+        chatgpt_agent_token=chatgpt_agent_token,
         groq_api_key=groq_api_key,
     )

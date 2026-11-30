@@ -1,0 +1,61 @@
+from __future__ import annotations
+
+import json
+from urllib.parse import urlsplit
+
+import aiohttp
+
+
+class AgentClient:
+    """Authenticated client for C.C.earch's owner-only agent endpoint."""
+
+    MAX_RESPONSE_BYTES = 768 * 1024
+
+    def __init__(self, url: str, token: str, *, timeout_seconds: float = 240):
+        self.url = url.strip()
+        self.token = token.strip()
+        self.timeout_seconds = timeout_seconds
+        parsed = urlsplit(self.url)
+        local_http = parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+        if not self.token or parsed.username or parsed.password or not parsed.hostname or (parsed.scheme != "https" and not local_http):
+            raise ValueError("Agent endpoint must use HTTPS (or loopback HTTP for local testing) and have a token.")
+
+    async def respond(self, *, user_id: int, request_id: str, input_items: list[dict], tools: list[dict], reasoning_effort: str = "low") -> dict:
+        if not isinstance(user_id, int) or user_id <= 0:
+            raise ValueError("A valid Telegram owner ID is required.")
+        if not request_id or len(request_id) > 128:
+            raise ValueError("Invalid agent request ID.")
+        payload = {
+            "user_id": user_id,
+            "request_id": request_id,
+            "input": input_items,
+            "tools": tools,
+            "reasoning_effort": reasoning_effort,
+        }
+        timeout = aiohttp.ClientTimeout(total=self.timeout_seconds, connect=15)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(
+                self.url,
+                headers={"Authorization": f"Bearer {self.token}"},
+                json=payload,
+                allow_redirects=False,
+            ) as response:
+                if response.content_length is not None and response.content_length > self.MAX_RESPONSE_BYTES:
+                    raise RuntimeError("C.C.earch returned an oversized agent response.")
+                raw = await response.content.read(self.MAX_RESPONSE_BYTES + 1)
+                if len(raw) > self.MAX_RESPONSE_BYTES:
+                    raise RuntimeError("C.C.earch returned an oversized agent response.")
+                try:
+                    result = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise RuntimeError("C.C.earch returned invalid JSON.") from exc
+                if response.status != 200:
+                    message = str(result.get("error") or "Agent request failed.") if isinstance(result, dict) else "Agent request failed."
+                    raise RuntimeError(message[:500])
+                if not isinstance(result, dict) or result.get("ok") is not True or result.get("status") != "completed":
+                    raise RuntimeError("C.C.earch returned an incomplete agent response.")
+                if result.get("request_id") != request_id or not isinstance(result.get("text"), str):
+                    raise RuntimeError("C.C.earch returned a mismatched agent response.")
+                if not isinstance(result.get("tool_calls"), list) or not isinstance(result.get("output_items"), list):
+                    raise RuntimeError("C.C.earch returned invalid function-call data.")
+                return result
