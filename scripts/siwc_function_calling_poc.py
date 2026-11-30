@@ -47,6 +47,7 @@ async def main() -> int:
         {"role": "user", "content": f"Call agent_test_echo with this exact value: {expected}"},
     ]
     call_count = 0
+    seen_call_ids: set[str] = set()
     for _ in range(5):
         result = await client.respond(
             user_id=user_id,
@@ -57,17 +58,26 @@ async def main() -> int:
         )
         calls = result["tool_calls"]
         if not calls:
-            if call_count == 0:
-                raise RuntimeError("SIWC returned text without calling agent_test_echo; the function-calling PoC did not pass.")
+            if call_count != 1:
+                raise RuntimeError(
+                    "SIWC function-calling PoC expected exactly one agent_test_echo call; "
+                    f"received {call_count}."
+                )
             print(result["text"])
             print(f"PASS: {call_count} function call(s), request_id={request_id}")
             return 0
 
+        if len(calls) != 1:
+            raise RuntimeError("SIWC function-calling PoC expected exactly one function call in a model turn.")
         input_items.extend(result["output_items"])
         for call in calls:
             call_count += 1
-            if call_count > 8 or call.get("name") != "agent_test_echo" or not call.get("call_id"):
+            call_id = call.get("call_id")
+            if call_count > 1 or call.get("name") != "agent_test_echo" or not call_id:
                 raise RuntimeError("SIWC returned an unexpected function call.")
+            if call_id in seen_call_ids:
+                raise RuntimeError("SIWC repeated a function call_id; refusing to execute it again.")
+            seen_call_ids.add(call_id)
             try:
                 arguments = json.loads(call["arguments"])
             except (KeyError, TypeError, json.JSONDecodeError) as exc:
