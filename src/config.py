@@ -58,6 +58,7 @@ class Settings:
     chatgpt_ai_token: str
     chatgpt_agent_url: str
     chatgpt_agent_token: str
+    secretary_agent_poc_enabled: bool
     groq_api_key: str
 
 
@@ -83,6 +84,7 @@ def get_settings() -> Settings:
     chatgpt_ai_token = os.getenv("CHATGPT_AI_TOKEN", "").strip()
     chatgpt_agent_url = os.getenv("CHATGPT_AGENT_URL", "").strip().rstrip("/")
     chatgpt_agent_token = os.getenv("CHATGPT_AGENT_TOKEN", "").strip()
+    secretary_agent_poc_enabled = _env_bool("SECRETARY_AGENT_POC_ENABLED", "0")
     groq_api_key = os.getenv("GROQ_API_KEY", "").strip()
     if bool(chatgpt_ocr_url) != bool(chatgpt_ocr_token):
         raise RuntimeError("Set both CHATGPT_OCR_URL and CHATGPT_OCR_TOKEN to enable OCR.")
@@ -124,5 +126,6 @@ def get_settings() -> Settings:
         chatgpt_ai_token=chatgpt_ai_token,
         chatgpt_agent_url=chatgpt_agent_url,
         chatgpt_agent_token=chatgpt_agent_token,
+        secretary_agent_poc_enabled=secretary_agent_poc_enabled,
         groq_api_key=groq_api_key,
     )
