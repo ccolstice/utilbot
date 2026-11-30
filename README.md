@@ -98,6 +98,18 @@ Turso can be used as the active database with `DATABASE_BACKEND=turso`. Set `TUR
 
 The optional secretary bot runs beside UtilBot in this same Render service. In Render → `gembabot` → Environment, add `SECRETARY_BOT_TOKEN` with the token from BotFather for the new bot, and `SECRETARY_OWNER_USER_ID` with your numeric Telegram user ID (the same ID used in `OWNER_USER_IDS`). Keep the existing `BOT_TOKEN` unchanged. The secretary's recent-chat list and timed actions use the currently configured database, including Turso when `DATABASE_BACKEND=turso`.
 
+## Read-only Telegram account PoC (owner only)
+
+This optional PoC runs inside the existing Render service; it does not add another bot or service. After the code is deployed, set these Render Environment values:
+
+- `TELETHON_READONLY_POC_ENABLED=1`
+- `TELETHON_API_ID` and `TELETHON_API_HASH` from your Telegram API application at [my.telegram.org](https://my.telegram.org)
+- `SECRETARY_OWNER_USER_ID` must equal your numeric Telegram user ID, and that ID must also be in `OWNER_USER_IDS`
+
+In a private chat with UtilBot, send `/telethonpoc`. Scan the temporary QR code using the official Telegram app on a device where your account is already signed in. The owner can then choose a group, inspect its latest ten messages, and wait for one new message (up to two minutes). The PoC does not send messages, join chats, or modify them. `/telethonpocstop` disconnects and clears the in-memory session.
+
+The Telegram authorization key exists only in process memory: it is not stored in SQLite/Turso, files, or logs. A Render restart/redeploy clears it, so the QR sign-in must be repeated afterward. QR images are sent only in the owner's private bot chat and deleted after successful login or timeout. If Telegram requires a two-step-verification password, the PoC stops; do not send that password to the bot.
+
 After deployment, start a private chat with the new bot and press Start. In Telegram's Chat Automation/Business settings, connect this bot and select the private chats it may manage; grant reply/edit and delete permissions. A private chat appears in `/chats` after the secretary receives a message from it.
 
 For groups, leave `Allow Groups` enabled in BotFather, add the bot to the selected group, and promote it to admin with the permission to delete messages. Group commands are deleted and replaced by a message sent from the bot because Telegram does not let bots edit another user's messages. An admin bot receives group messages even while privacy mode remains enabled; the handler only runs dot commands sent by `SECRETARY_OWNER_USER_ID` and only deletes other users' messages while `.mute` is active. A group appears in `/chats` after the bot receives a group message. In a connected private chat or group, send `.mute`, `.typing 30min`, `.type текст`, `.del 100 текст`, `.spam 5 текст`, `.hack`, `.flip текст`, or `.tiny текст` directly. The command may remain visible briefly until Telegram processes its deletion. In the secretary bot's private chat, use `/chats` to choose a target and then send the same dot command as a fallback.

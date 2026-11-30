@@ -27,6 +27,12 @@ services:
         sync: false
       - key: SECRETARY_AGENT_POC_ENABLED
         value: "0"
+      - key: TELETHON_READONLY_POC_ENABLED
+        value: "0"
+      - key: TELETHON_API_ID
+        sync: false
+      - key: TELETHON_API_HASH
+        sync: false
       - key: RENDER_FREE_MODE
         value: "1"
       - key: ENABLE_FILE_LOG
