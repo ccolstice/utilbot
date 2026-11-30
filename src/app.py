@@ -76,6 +76,7 @@ from src.services.chatgpt_ocr_service import ChatGptOcrService
 from src.services.chatgpt_ai_service import ChatGptAiService
 from src.services.agent.agent_client import AgentClient
 from src.services.agent.poc import run_agent_function_poc
+from src.services.telethon_readonly_poc import TelethonReadonlyPoc
 from src.services.groq_transcription_service import GroqTranscriptionService
 from src.services.secretary_service import SecretaryService
 from src.services.link_service import LinkService
@@ -88,6 +89,7 @@ from src.utils.filters import WhitelistFilter, effective_allowed_user_ids, is_al
 settings = get_settings()
 BOT_TOKEN = settings.bot_token
 STARTED_AT = time.time()
+telethon_readonly_poc = TelethonReadonlyPoc(settings)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -1992,6 +1994,117 @@ async def agent_function_poc_handler(message: Message):
     await progress.edit_text(f"✅ SIWC Function Calling работает: функция вызвана один раз, результат возвращён модели.\n\n{final_text[:2500]}")
 
 
+def _is_telethon_poc_owner(event: Message | CallbackQuery) -> bool:
+    user = event.from_user
+    chat = event.chat if isinstance(event, Message) else (event.message.chat if event.message else None)
+    return bool(
+        user
+        and chat
+        and chat.type == "private"
+        and settings.secretary_owner_user_id > 0
+        and user.id == settings.secretary_owner_user_id
+    )
+
+
+async def _show_telethon_groups(target: Message | CallbackQuery) -> None:
+    groups = await telethon_readonly_poc.list_groups()
+    if not groups:
+        text = "Авторизация есть, но групповые чаты не найдены."
+        if isinstance(target, CallbackQuery) and target.message:
+            await target.message.edit_text(text)
+        else:
+            await target.answer(text)
+        return
+
+    rows = [
+        [InlineKeyboardButton(text=title[:48], callback_data=f"telethonpoc:group:{chat_id}")]
+        for chat_id, title in groups
+    ]
+    keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
+    text = f"Выбери группу для read-only PoC (показаны группы из последних диалогов): {len(groups)}"
+    if isinstance(target, CallbackQuery) and target.message:
+        await target.message.edit_text(text, reply_markup=keyboard)
+    else:
+        await target.answer(text, reply_markup=keyboard)
+
+
+@dp.message(Command("telethonpoc"))
+async def telethon_readonly_poc_handler(message: Message):
+    if not _is_telethon_poc_owner(message):
+        return
+    if not settings.telethon_readonly_poc_enabled:
+        await message.answer("PoC выключен. После PR включи TELETHON_READONLY_POC_ENABLED в Render Environment.")
+        return
+    try:
+        if await telethon_readonly_poc.authorized():
+            await _show_telethon_groups(message)
+            return
+        status = await telethon_readonly_poc.start_login(bot, message.chat.id)
+        if status == "already_authorized":
+            await _show_telethon_groups(message)
+        else:
+            await message.answer(status)
+    except Exception as exc:
+        logging.warning("Telethon PoC start failed (%s)", type(exc).__name__)
+        await message.answer(f"❌ Не удалось запустить PoC ({type(exc).__name__}). Подробности смотри в Render Logs.")
+
+
+@dp.callback_query(F.data.startswith("telethonpoc:"))
+async def telethon_readonly_poc_callback(callback: CallbackQuery):
+    if not _is_telethon_poc_owner(callback):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await callback.answer()
+    if not callback.message:
+        return
+    try:
+        parts = (callback.data or "").split(":")
+        if len(parts) == 2 and parts[1] == "groups":
+            await _show_telethon_groups(callback)
+            return
+        if len(parts) != 3:
+            await callback.message.answer("Кнопка устарела. Отправь /telethonpoc.")
+            return
+        action, raw_chat_id = parts[1], parts[2]
+        chat_id = int(raw_chat_id)
+        if action == "group":
+            title, messages = await telethon_readonly_poc.recent_messages(chat_id)
+            lines = [f"📖 {title} — последние {len(messages)} сообщений (только просмотр):", ""]
+            for item in messages:
+                lines.append(f"[{item['date']}] sender {item['sender_id']}:\n{item['text']}")
+            if not messages:
+                lines.append("В группе пока нет сообщений.")
+            markup = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="👂 Ждать одно новое сообщение", callback_data=f"telethonpoc:listen:{chat_id}")],
+                [InlineKeyboardButton(text="⬅️ Список групп", callback_data="telethonpoc:groups")],
+            ])
+            await callback.message.edit_text("\n\n".join(lines)[:3900], reply_markup=markup)
+            return
+        if action == "listen":
+            progress = await callback.message.answer("👂 Жду одно новое сообщение в выбранной группе, максимум 2 минуты…")
+            result = await telethon_readonly_poc.wait_for_one_message(chat_id)
+            if result is None:
+                await progress.edit_text("⌛ За 2 минуты нового сообщения не было. Авторизованное соединение переподключено.")
+            else:
+                await progress.edit_text(
+                    "✅ Получено одно новое сообщение; Telegram-соединение затем успешно переподключено.\n\n"
+                    f"[{result['date']}] sender {result['sender_id']}:\n{result['text']}"
+                )
+            return
+        await callback.message.answer("Неизвестное действие. Отправь /telethonpoc.")
+    except Exception as exc:
+        logging.warning("Telethon PoC action failed (%s)", type(exc).__name__)
+        await callback.message.answer(f"❌ Действие не выполнено ({type(exc).__name__}). Отправь /telethonpoc.")
+
+
+@dp.message(Command("telethonpocstop"))
+async def telethon_readonly_poc_stop_handler(message: Message):
+    if not _is_telethon_poc_owner(message):
+        return
+    await telethon_readonly_poc.close()
+    await message.answer("PoC отключён, временная Telegram-сессия очищена из памяти. Следующий вход — через /telethonpoc.")
+
+
 @dp.message(Command("backup"))
 async def backup_command_handler(message: Message):
     if not backup_recipients:
@@ -3795,6 +3908,7 @@ async def main():
     try:
         await dp.start_polling(bot)
     finally:
+        await telethon_readonly_poc.close()
         reminder_task.cancel()
         rss_task.cancel()
         backup_task.cancel()
