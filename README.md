@@ -107,3 +107,7 @@ In a connected private chat, `.быдло`, `.троль`, `.офис`, and `.р
 `.tiny` renders Latin text with small-cap characters and transliterates Russian Cyrillic to Latin small caps so Russian input changes visibly too.
 
 The secretary uses a separate BotFather token and Telegram polling loop inside the existing UtilBot process. Its optional AI reply modes send a short chat context to the SIWC service; the bot answers only when one of the modes is enabled in that private chat.
+
+### SIWC Function Calling proof of concept
+
+The isolated `src/services/agent/agent_client.py` client talks to C.C.earch's owner-only `/internal/agent/respond` endpoint. It does not replace `ChatGptAiService` or change current Secretary behavior. Configure `CHATGPT_AGENT_URL` and `CHATGPT_AGENT_TOKEN` only after the matching `UTILBOT_AGENT_TOKEN` exists in C.C.earch. `scripts/siwc_function_calling_poc.py` exercises a harmless `agent_test_echo` function and the full model → UtilBot function → model round trip; it must be run manually against a connected SIWC test account before building the Agent Core.
