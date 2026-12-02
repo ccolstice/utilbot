@@ -699,8 +699,11 @@ class SecretaryService:
                     logger.warning("Secretary Agent archive status failed (%s)", type(exc).__name__)
             archive_status = f"Архив: {archive['archive_title']}" if archive else "Архив: не подключён"
             digest_enabled = await asyncio.to_thread(AgentSessionStore.scheduled_summaries_enabled)
+            request_budget_enabled = await asyncio.to_thread(AgentSessionStore.request_budget_enabled)
+            budget_label = "вкл" if request_budget_enabled else "выкл"
             status = ("Личные задачи доступны. Мониторинг, автоанализ, память, ответы, реакции и архив настраиваются отдельно для каждой группы. "
                       f"Автосводки: {'вкл' if digest_enabled else 'выкл'}.\n"
+                      f"Внутренний лимит запросов: {budget_label} (5/час; до 30/сутки: 20 автоматических и 10 ручных).\n"
                       f"Автоматические режимы изначально выключены; ответы и реакции дополнительно закрыты глобальными Render-флагами.\n{archive_status}")
             rows = [
                 [{"text": "📝 Новая задача", "callback_data": "agent:new"}],
@@ -708,6 +711,8 @@ class SecretaryService:
                 [{"text": "📋 Задачи", "callback_data": "agent:tasks"}],
                 [{"text": f"🗓 Автосводки: {'выкл' if digest_enabled else 'вкл'}",
                   "callback_data": "agent:digest_toggle"}],
+                [{"text": f"⏱ Лимит запросов: {'выключить' if request_budget_enabled else 'включить'}",
+                  "callback_data": "agent:request_budget_toggle"}],
                 [{"text": "📚 Архив", "callback_data": "agent:archive"}],
                 [{"text": "🧠 Память и действия", "callback_data": "agent:memory"}],
                 [{"text": "❔ Как это работает", "callback_data": "agent:help"}],
@@ -1394,6 +1399,10 @@ class SecretaryService:
                         return
                     await asyncio.to_thread(AgentSessionStore.set_scheduled_summaries_enabled, enabled)
                     await self._agent_menu(chat_id, message_id)
+            elif action == "request_budget_toggle":
+                enabled = not await asyncio.to_thread(AgentSessionStore.request_budget_enabled)
+                await asyncio.to_thread(AgentSessionStore.set_request_budget_enabled, enabled)
+                await self._agent_menu(chat_id, message_id)
             elif action == "tasks":
                 tasks = await self._db(lambda conn: AgentTaskStore.list_recent(conn, self.owner_id, 12))
                 labels = {"manual_question": "вопрос", "archive_backfill": "загрузка истории"}

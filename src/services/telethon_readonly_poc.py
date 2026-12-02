@@ -683,7 +683,7 @@ class TelethonReadonlyPoc:
         valid_items: list[tuple[int, int]] = []
         try:
             client = AgentClient(self._settings.chatgpt_agent_url, self._settings.chatgpt_agent_token,
-                                 request_budget_enabled=self._settings.agent_request_budget_enabled)
+                                 request_budget_enabled=None)
             telegram_client = await self._client_or_create()
             for peer_id, message_id in items:
                 entity = self._dialogs.get(peer_id)
@@ -969,7 +969,7 @@ class TelethonReadonlyPoc:
             async with AGENT_TASK_LOCK:
                 response = await AgentClient(
                     self._settings.chatgpt_agent_url, self._settings.chatgpt_agent_token,
-                    request_budget_enabled=self._settings.agent_request_budget_enabled,
+                    request_budget_enabled=None,
                 ).respond(
                     user_id=owner_id, request_id=request_id,
                     input_items=[

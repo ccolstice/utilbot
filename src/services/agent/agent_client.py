@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 import aiohttp
 
 from src.services.agent.budget import AgentBudgetExceeded, AgentRequestBudget
+from src.services.agent.session_store import AgentSessionStore
 
 _GLOBAL_AGENT_REQUEST_LOCK = asyncio.Lock()
 
@@ -23,11 +24,13 @@ class AgentClient:
     MAX_RESPONSE_BYTES = 768 * 1024
 
     def __init__(self, url: str, token: str, *, timeout_seconds: float = 240,
-                 request_budget_enabled: bool = False):
+                 request_budget_enabled: bool | None = False):
         self.url = url.strip()
         self.token = token.strip()
         self.timeout_seconds = timeout_seconds
-        self.request_budget_enabled = bool(request_budget_enabled)
+        self.request_budget_enabled = (
+            None if request_budget_enabled is None else bool(request_budget_enabled)
+        )
         parsed = urlsplit(self.url)
         local_http = parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
         if not self.token or parsed.username or parsed.password or not parsed.hostname or (parsed.scheme != "https" and not local_http):
@@ -49,7 +52,10 @@ class AgentClient:
             raise ValueError("A valid Telegram owner ID is required.")
         if not request_id or len(request_id) > 128:
             raise ValueError("Invalid agent request ID.")
-        if self.request_budget_enabled:
+        budget_enabled = self.request_budget_enabled
+        if budget_enabled is None:
+            budget_enabled = await asyncio.to_thread(AgentSessionStore.request_budget_enabled)
+        if budget_enabled:
             reserved = await asyncio.to_thread(AgentRequestBudget.reserve, user_id, request_kind)
             if not reserved:
                 retry_at = await asyncio.to_thread(AgentRequestBudget.next_available_at, user_id, request_kind)
