@@ -328,6 +328,73 @@ class TelethonReadonlyPoc:
         )
         return {"chat_id": archive_chat_id, "title": title, "test_message_id": int(test.id)}
 
+    async def _delete_archive_copies(self, archive_ids: dict[int, list[int]]) -> int:
+        if not archive_ids:
+            return 0
+        client = await self._client_or_create()
+        if not await self._ensure_owner_session(client):
+            raise RuntimeError("Подключи Telegram-аккаунт перед удалением архивных копий.")
+        deleted = 0
+        for archive_chat_id, ids in archive_ids.items():
+            entity = await client.get_entity(int(archive_chat_id))
+            unique_ids = sorted({int(value) for value in ids if int(value) > 0})
+            for offset in range(0, len(unique_ids), 100):
+                batch = unique_ids[offset:offset + 100]
+                await client.delete_messages(entity, batch)
+                deleted += len(batch)
+        return deleted
+
+    async def delete_group_agent_data(self, peer_id: int) -> dict[str, int]:
+        owner_id = int(self._settings.secretary_owner_user_id)
+        peer_id = int(peer_id)
+        selected = await asyncio.to_thread(AgentSessionStore.selected_chat_ids, owner_id)
+        if peer_id not in selected:
+            raise PermissionError("Group is not selected by the owner.")
+        await asyncio.to_thread(AgentSessionStore.disable_group_modes, owner_id, peer_id)
+        archive_ids = await asyncio.to_thread(AgentArchiveStore.archive_message_ids, peer_id)
+        memory_ids = await asyncio.to_thread(AgentMemoryStore.archive_message_ids, peer_id)
+        for archive_chat_id, ids in memory_ids.items():
+            archive_ids.setdefault(archive_chat_id, []).extend(ids)
+        async with self._operation_lock:
+            deleted = await self._delete_archive_copies(archive_ids)
+        await asyncio.to_thread(AgentArchiveStore.delete_source_refs, peer_id)
+        await asyncio.to_thread(AgentMemoryStore.delete_refs, peer_id)
+        await asyncio.to_thread(AgentSessionStore.clear_group_data, owner_id, peer_id)
+        return {"deleted_archive_messages": deleted}
+
+    async def clear_all_agent_data(self) -> dict[str, int | bool]:
+        owner_id = int(self._settings.secretary_owner_user_id)
+        await asyncio.to_thread(AgentSessionStore.disable_all_modes, owner_id)
+        archive_ids = await asyncio.to_thread(AgentArchiveStore.archive_message_ids)
+        memory_ids = await asyncio.to_thread(AgentMemoryStore.archive_message_ids)
+        for archive_chat_id, ids in memory_ids.items():
+            archive_ids.setdefault(archive_chat_id, []).extend(ids)
+        config = await asyncio.to_thread(AgentArchiveStore.get_config, owner_id)
+        if config and config.get("test_message_id"):
+            archive_ids.setdefault(int(config["archive_chat_id"]), []).append(int(config["test_message_id"]))
+        async with self._operation_lock:
+            deleted = await self._delete_archive_copies(archive_ids)
+            client = await self._client_or_create()
+            session_revoked = False
+            if await self._ensure_owner_session(client):
+                session_revoked = bool(await client.log_out())
+            self._client = None
+            self._dialogs.clear()
+        await asyncio.to_thread(AgentSessionStore.clear_all_agent_data, owner_id)
+        return {"deleted_archive_messages": deleted, "session_revoked": session_revoked}
+
+    async def revoke_telegram_session(self) -> dict[str, bool]:
+        owner_id = int(self._settings.secretary_owner_user_id)
+        await asyncio.to_thread(AgentSessionStore.disable_all_modes, owner_id)
+        async with self._operation_lock:
+            client = await self._client_or_create()
+            authorized = bool(await self._ensure_owner_session(client))
+            session_revoked = bool(await client.log_out()) if authorized else False
+            self._client = None
+            self._dialogs.clear()
+        await asyncio.to_thread(AgentSessionStore.delete_session, owner_id)
+        return {"session_revoked": session_revoked, "session_was_authorized": authorized}
+
     async def archive_selected_message(self, peer_id: int, message_id: int) -> dict[str, Any]:
         """Copy one selected-group message to the private archive, without blind retries."""
         await self._require_agent_active()

@@ -126,6 +126,109 @@ class AgentSessionStore:
             conn.close()
 
     @staticmethod
+    def delete_session(owner_user_id: int) -> bool:
+        conn = get_connection()
+        try:
+            cursor = conn.execute(
+                "DELETE FROM agent_telegram_sessions WHERE owner_user_id=?", (int(owner_user_id),),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+        finally:
+            conn.close()
+
+    @staticmethod
+    def disable_group_modes(owner_user_id: int, peer_id: int) -> None:
+        conn = get_connection()
+        try:
+            conn.execute(
+                "UPDATE agent_groups SET monitor_enabled=0, auto_analysis=0, auto_archive=0, "
+                "archive_mode='none', auto_reply=0, auto_reactions=0, auto_memory=0, updated_at=? "
+                "WHERE owner_user_id=? AND peer_id=?",
+                (time.time(), int(owner_user_id), int(peer_id)),
+            )
+            conn.execute("UPDATE agent_inbox SET reaction_status='off' WHERE peer_id=?", (int(peer_id),))
+            conn.execute(
+                "UPDATE agent_tasks SET status='cancelled', lease_until=NULL, lease_token=NULL, updated_at=? "
+                "WHERE owner_user_id=? AND task_type='archive_backfill' AND scope_peer_id=? "
+                "AND status IN ('queued','processing')",
+                (time.time(), int(owner_user_id), int(peer_id)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def disable_all_modes(owner_user_id: int) -> None:
+        conn = get_connection()
+        try:
+            conn.execute(
+                "UPDATE agent_groups SET monitor_enabled=0, auto_analysis=0, auto_archive=0, "
+                "archive_mode='none', auto_reply=0, auto_reactions=0, auto_memory=0, updated_at=? "
+                "WHERE owner_user_id=?",
+                (time.time(), int(owner_user_id)),
+            )
+            conn.execute("UPDATE agent_inbox SET reaction_status='off'")
+            conn.execute(
+                "UPDATE agent_tasks SET status='cancelled', lease_until=NULL, lease_token=NULL, updated_at=? "
+                "WHERE owner_user_id=? AND status IN ('queued','processing')",
+                (time.time(), int(owner_user_id)),
+            )
+            conn.execute(
+                "INSERT INTO agent_settings(key, value, updated_at) VALUES ('agent_emergency_stop', '1', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value='1', updated_at=excluded.updated_at",
+                (time.time(),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def clear_group_data(owner_user_id: int, peer_id: int) -> None:
+        conn = get_connection()
+        try:
+            conn.execute("DELETE FROM agent_archive_refs WHERE source_peer_id=?", (int(peer_id),))
+            conn.execute(
+                "DELETE FROM agent_inbox WHERE peer_id=?", (int(peer_id),),
+            )
+            conn.execute("DELETE FROM agent_digests WHERE owner_user_id=? AND peer_id=?",
+                         (int(owner_user_id), int(peer_id)))
+            conn.execute(
+                "DELETE FROM agent_tasks WHERE owner_user_id=? AND task_type='archive_backfill' AND scope_peer_id=?",
+                (int(owner_user_id), int(peer_id)),
+            )
+            conn.execute("DELETE FROM agent_actions WHERE owner_user_id=? AND source_peer_id=?",
+                         (int(owner_user_id), int(peer_id)))
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def clear_all_agent_data(owner_user_id: int) -> None:
+        conn = get_connection()
+        try:
+            for table, owner_column in (
+                ("agent_selected_chats", "owner_user_id"), ("agent_groups", "owner_user_id"),
+                ("agent_tasks", "owner_user_id"), ("agent_actions", "owner_user_id"),
+                ("agent_archive_config", "owner_user_id"), ("agent_digests", "owner_user_id"),
+                ("agent_ai_requests", "owner_user_id"), ("agent_telegram_sessions", "owner_user_id"),
+            ):
+                conn.execute(f"DELETE FROM {table} WHERE {owner_column}=?", (int(owner_user_id),))
+            conn.execute("DELETE FROM agent_archive_refs")
+            conn.execute("DELETE FROM agent_memory_refs")
+            conn.execute("DELETE FROM agent_inbox")
+            conn.execute("DELETE FROM agent_settings WHERE key LIKE 'agent_%'")
+            conn.execute("DELETE FROM agent_worker_state WHERE worker_name LIKE 'agent_%'")
+            conn.execute(
+                "INSERT INTO agent_settings(key, value, updated_at) VALUES ('agent_emergency_stop', '1', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value='1', updated_at=excluded.updated_at",
+                (time.time(),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
     def emergency_stopped() -> bool:
         conn = get_connection()
         try:

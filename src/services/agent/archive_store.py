@@ -86,6 +86,35 @@ class AgentArchiveStore:
             conn.close()
 
     @staticmethod
+    def archive_message_ids(peer_id: int | None = None) -> dict[int, list[int]]:
+        conn = get_connection()
+        try:
+            query = "SELECT archive_chat_id, archive_message_id FROM agent_archive_refs WHERE copy_status='copied' AND archive_message_id IS NOT NULL"
+            params: tuple = ()
+            if peer_id is not None:
+                query += " AND source_peer_id=?"
+                params = (int(peer_id),)
+            rows = conn.execute(query, params).fetchall()
+            result: dict[int, list[int]] = {}
+            for row in rows:
+                result.setdefault(int(row["archive_chat_id"]), []).append(int(row["archive_message_id"]))
+            return result
+        finally:
+            conn.close()
+
+    @staticmethod
+    def delete_source_refs(peer_id: int | None = None) -> None:
+        conn = get_connection()
+        try:
+            if peer_id is None:
+                conn.execute("DELETE FROM agent_archive_refs")
+            else:
+                conn.execute("DELETE FROM agent_archive_refs WHERE source_peer_id=?", (int(peer_id),))
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
     def save_config(owner_user_id: int, chat_id: int, title: str, test_message_id: int | None) -> None:
         conn = get_connection()
         try:
