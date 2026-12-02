@@ -383,6 +383,26 @@ def init_db():
         updated_at REAL NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS agent_telegram_accounts (
+        owner_user_id INTEGER NOT NULL,
+        telegram_user_id INTEGER NOT NULL,
+        telegram_username TEXT,
+        first_name TEXT,
+        encrypted_session TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL,
+        PRIMARY KEY(owner_user_id, telegram_user_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_account_features (
+        owner_user_id INTEGER NOT NULL,
+        feature TEXT NOT NULL,
+        telegram_user_id INTEGER NOT NULL,
+        updated_at REAL NOT NULL,
+        PRIMARY KEY(owner_user_id, feature)
+    );
+
     CREATE TABLE IF NOT EXISTS agent_selected_chats (
         owner_user_id INTEGER NOT NULL,
         chat_id INTEGER NOT NULL,
@@ -688,6 +708,15 @@ def init_db():
     CREATE INDEX IF NOT EXISTS idx_secretary_message_events_recent
         ON secretary_message_events(event_type, created_at DESC);
     """)
+
+    # Keep the existing primary session visible in the account manager without
+    # changing or re-encrypting its legacy storage.
+    conn.execute(
+        """INSERT OR IGNORE INTO agent_telegram_accounts
+           (owner_user_id,telegram_user_id,telegram_username,encrypted_session,enabled,created_at,updated_at)
+           SELECT owner_user_id,telegram_user_id,telegram_username,encrypted_session,1,updated_at,updated_at
+           FROM agent_telegram_sessions"""
+    )
 
     conn.commit()
     conn.close()

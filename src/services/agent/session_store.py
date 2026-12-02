@@ -14,6 +14,10 @@ from src.db.database import get_connection
 
 _SESSION_AAD = b"utilbot-agent-telegram-session:v1"
 _INBOX_MAX_ROWS = 5000
+AGENT_ACCOUNT_LIMIT = 10
+AGENT_ACCOUNT_FEATURES = {
+    "monitor", "reactions", "archive", "analysis", "replies", "memory",
+}
 
 
 class AgentSessionDecryptionError(RuntimeError):
@@ -121,6 +125,238 @@ class AgentSessionStore:
                      updated_at = excluded.updated_at""",
                 (int(owner_user_id), int(telegram_user_id), (username or "")[:64] or None, encrypted, time.time()),
             )
+            conn.execute(
+                """INSERT INTO agent_telegram_accounts
+                   (owner_user_id,telegram_user_id,telegram_username,encrypted_session,enabled,created_at,updated_at)
+                   VALUES (?,?,?,?,1,?,?)
+                   ON CONFLICT(owner_user_id,telegram_user_id) DO UPDATE SET
+                     telegram_username=excluded.telegram_username,encrypted_session=excluded.encrypted_session,
+                     enabled=1,updated_at=excluded.updated_at""",
+                (int(owner_user_id), int(telegram_user_id), (username or "")[:64] or None,
+                 encrypted, time.time(), time.time()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def save_linked_account(
+        self, owner_user_id: int, telegram_user_id: int, username: str | None,
+        first_name: str | None, session_string: str,
+    ) -> None:
+        owner_user_id, telegram_user_id = int(owner_user_id), int(telegram_user_id)
+        if owner_user_id == telegram_user_id:
+            raise ValueError("The primary owner account is already connected.")
+        encrypted = encrypt_session(session_string, self._encryption_key)
+        now = time.time()
+        conn = get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            primary = conn.execute(
+                "SELECT telegram_user_id FROM agent_telegram_sessions WHERE owner_user_id=?",
+                (owner_user_id,),
+            ).fetchone()
+            if primary and int(primary["telegram_user_id"]) == telegram_user_id:
+                raise ValueError("This Telegram account is already connected as the primary account.")
+            existing = conn.execute(
+                "SELECT 1 FROM agent_telegram_accounts WHERE owner_user_id=? AND telegram_user_id=?",
+                (owner_user_id, telegram_user_id),
+            ).fetchone()
+            if existing:
+                raise ValueError("Этот Telegram-аккаунт уже подключён.")
+            count = conn.execute(
+                "SELECT COUNT(*) AS n FROM agent_telegram_accounts WHERE owner_user_id=?",
+                (owner_user_id,),
+            ).fetchone()
+            # Migrate/represent the existing primary session in the same list.
+            if primary and not conn.execute(
+                "SELECT 1 FROM agent_telegram_accounts WHERE owner_user_id=? AND telegram_user_id=?",
+                (owner_user_id, int(primary["telegram_user_id"])),
+            ).fetchone():
+                conn.execute(
+                    "INSERT INTO agent_telegram_accounts(owner_user_id,telegram_user_id,telegram_username,encrypted_session,enabled,created_at,updated_at) "
+                    "SELECT owner_user_id,telegram_user_id,telegram_username,encrypted_session,1,updated_at,updated_at "
+                    "FROM agent_telegram_sessions WHERE owner_user_id=?",
+                    (owner_user_id,),
+                )
+                count = conn.execute(
+                    "SELECT COUNT(*) AS n FROM agent_telegram_accounts WHERE owner_user_id=?",
+                    (owner_user_id,),
+                ).fetchone()
+            if int(count["n"] or 0) >= AGENT_ACCOUNT_LIMIT:
+                raise ValueError(f"Можно подключить не больше {AGENT_ACCOUNT_LIMIT} Telegram-аккаунтов.")
+            conn.execute(
+                """INSERT INTO agent_telegram_accounts
+                   (owner_user_id,telegram_user_id,telegram_username,first_name,encrypted_session,enabled,created_at,updated_at)
+                   VALUES (?,?,?,?,?,1,?,?)
+                   ON CONFLICT(owner_user_id,telegram_user_id) DO UPDATE SET
+                     telegram_username=excluded.telegram_username, first_name=excluded.first_name,
+                     encrypted_session=excluded.encrypted_session, enabled=1, updated_at=excluded.updated_at""",
+                (owner_user_id, telegram_user_id, (username or "")[:64] or None,
+                 (first_name or "")[:128] or None, encrypted, now, now),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def load_linked_session(
+        self, owner_user_id: int, telegram_user_id: int, *, include_disabled: bool = False,
+    ) -> str | None:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT encrypted_session FROM agent_telegram_accounts WHERE owner_user_id=? AND telegram_user_id=? "
+                + ("" if include_disabled else "AND enabled=1"),
+                (int(owner_user_id), int(telegram_user_id)),
+            ).fetchone()
+            if row is None:
+                return None
+            return decrypt_session(row["encrypted_session"], self._encryption_key)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def list_telegram_accounts(owner_user_id: int) -> list[dict[str, object]]:
+        owner_user_id = int(owner_user_id)
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT telegram_user_id,telegram_username,first_name,enabled,created_at,updated_at "
+                "FROM agent_telegram_accounts WHERE owner_user_id=? ORDER BY created_at,telegram_user_id",
+                (owner_user_id,),
+            ).fetchall()
+            accounts = [{key: row[key] for key in row.keys()} for row in rows]
+            if not accounts:
+                primary = conn.execute(
+                    "SELECT telegram_user_id,telegram_username,updated_at FROM agent_telegram_sessions WHERE owner_user_id=?",
+                    (owner_user_id,),
+                ).fetchone()
+                if primary:
+                    accounts.append({
+                        "telegram_user_id": int(primary["telegram_user_id"]),
+                        "telegram_username": primary["telegram_username"], "first_name": None,
+                        "enabled": 1, "created_at": primary["updated_at"],
+                        "updated_at": primary["updated_at"],
+                    })
+            return accounts
+        finally:
+            conn.close()
+
+    @staticmethod
+    def remove_linked_account(owner_user_id: int, telegram_user_id: int) -> bool:
+        owner_user_id, telegram_user_id = int(owner_user_id), int(telegram_user_id)
+        conn = get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            primary = conn.execute(
+                "SELECT telegram_user_id FROM agent_telegram_sessions WHERE owner_user_id=?",
+                (owner_user_id,),
+            ).fetchone()
+            if telegram_user_id == owner_user_id or (primary and int(primary["telegram_user_id"]) == telegram_user_id):
+                raise ValueError("Основной аккаунт нельзя удалить из списка дополнительных аккаунтов.")
+            cur = conn.execute(
+                "DELETE FROM agent_telegram_accounts WHERE owner_user_id=? AND telegram_user_id=?",
+                (owner_user_id, telegram_user_id),
+            )
+            conn.execute(
+                "DELETE FROM agent_account_features WHERE owner_user_id=? AND telegram_user_id=?",
+                (owner_user_id, telegram_user_id),
+            )
+            conn.commit()
+            return cur.rowcount == 1
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    @staticmethod
+    def set_linked_account_enabled(owner_user_id: int, telegram_user_id: int, enabled: bool) -> bool:
+        owner_user_id, telegram_user_id = int(owner_user_id), int(telegram_user_id)
+        conn = get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            primary = conn.execute(
+                "SELECT telegram_user_id FROM agent_telegram_sessions WHERE owner_user_id=?",
+                (owner_user_id,),
+            ).fetchone()
+            if telegram_user_id == owner_user_id or (primary and int(primary["telegram_user_id"]) == telegram_user_id):
+                raise ValueError("Основной аккаунт нельзя выключить как дополнительный.")
+            cur = conn.execute(
+                "UPDATE agent_telegram_accounts SET enabled=?,updated_at=? WHERE owner_user_id=? AND telegram_user_id=?",
+                (1 if enabled else 0, time.time(), owner_user_id, telegram_user_id),
+            )
+            if not enabled:
+                conn.execute(
+                    "DELETE FROM agent_account_features WHERE owner_user_id=? AND telegram_user_id=?",
+                    (owner_user_id, telegram_user_id),
+                )
+            conn.commit()
+            return cur.rowcount == 1
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    @staticmethod
+    def account_for_feature(owner_user_id: int, feature: str) -> int:
+        if feature not in AGENT_ACCOUNT_FEATURES:
+            raise ValueError("Unknown Secretary Agent account feature.")
+        owner_user_id = int(owner_user_id)
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT telegram_user_id FROM agent_account_features WHERE owner_user_id=? AND feature=?",
+                (owner_user_id, feature),
+            ).fetchone()
+            account_id = int(row["telegram_user_id"]) if row else owner_user_id
+            exists = conn.execute(
+                "SELECT 1 FROM agent_telegram_accounts WHERE owner_user_id=? AND telegram_user_id=? AND enabled=1",
+                (owner_user_id, account_id),
+            ).fetchone()
+            if exists:
+                return account_id
+            primary = conn.execute(
+                "SELECT telegram_user_id FROM agent_telegram_sessions WHERE owner_user_id=?",
+                (owner_user_id,),
+            ).fetchone()
+            if primary and int(primary["telegram_user_id"]) == account_id:
+                return account_id
+            return owner_user_id
+        finally:
+            conn.close()
+
+    @staticmethod
+    def set_account_feature(owner_user_id: int, feature: str, telegram_user_id: int) -> None:
+        if feature not in AGENT_ACCOUNT_FEATURES:
+            raise ValueError("Unknown Secretary Agent account feature.")
+        owner_user_id, telegram_user_id = int(owner_user_id), int(telegram_user_id)
+        conn = get_connection()
+        try:
+            linked = conn.execute(
+                "SELECT 1 FROM agent_telegram_accounts WHERE owner_user_id=? AND telegram_user_id=? AND enabled=1",
+                (owner_user_id, telegram_user_id),
+            ).fetchone()
+            primary = conn.execute(
+                "SELECT 1 FROM agent_telegram_sessions WHERE owner_user_id=? AND telegram_user_id=?",
+                (owner_user_id, telegram_user_id),
+            ).fetchone()
+            if not linked and not primary:
+                raise ValueError("Аккаунт не подключён или отключён.")
+            if telegram_user_id == owner_user_id or primary:
+                conn.execute(
+                    "DELETE FROM agent_account_features WHERE owner_user_id=? AND feature=?",
+                    (owner_user_id, feature),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO agent_account_features(owner_user_id,feature,telegram_user_id,updated_at) VALUES(?,?,?,?) "
+                    "ON CONFLICT(owner_user_id,feature) DO UPDATE SET telegram_user_id=excluded.telegram_user_id,updated_at=excluded.updated_at",
+                    (owner_user_id, feature, telegram_user_id, time.time()),
+                )
             conn.commit()
         finally:
             conn.close()
@@ -132,6 +368,8 @@ class AgentSessionStore:
             cursor = conn.execute(
                 "DELETE FROM agent_telegram_sessions WHERE owner_user_id=?", (int(owner_user_id),),
             )
+            conn.execute("DELETE FROM agent_telegram_accounts WHERE owner_user_id=?", (int(owner_user_id),))
+            conn.execute("DELETE FROM agent_account_features WHERE owner_user_id=?", (int(owner_user_id),))
             conn.commit()
             return cursor.rowcount == 1
         finally:
@@ -212,6 +450,7 @@ class AgentSessionStore:
                 ("agent_tasks", "owner_user_id"), ("agent_actions", "owner_user_id"),
                 ("agent_archive_config", "owner_user_id"), ("agent_digests", "owner_user_id"),
                 ("agent_ai_requests", "owner_user_id"), ("agent_telegram_sessions", "owner_user_id"),
+                ("agent_telegram_accounts", "owner_user_id"), ("agent_account_features", "owner_user_id"),
             ):
                 conn.execute(f"DELETE FROM {table} WHERE {owner_column}=?", (int(owner_user_id),))
             conn.execute("DELETE FROM agent_archive_refs")

@@ -65,13 +65,15 @@ class TelethonReadonlyPoc:
         self._notification_sender = notification_sender
         self._action_proposal_sender = None
         self._client: TelegramClient | None = None
+        self._account_clients: dict[int, TelegramClient] = {}
+        self._client_account_ids: dict[int, int] = {}
         self._session_store = AgentSessionStore(settings.agent_session_encryption_key)
         self._login_task: asyncio.Task | None = None
         self._qr_message_id: int | None = None
         self._password_future: asyncio.Future[str | None] | None = None
         self._password_owner_id: int | None = None
         self._password_chat_id: int | None = None
-        self._dialogs: dict[int, Any] = {}
+        self._dialogs_by_account: dict[int, dict[int, Any]] = {}
         self._operation_lock = asyncio.Lock()
 
     @property
@@ -102,20 +104,51 @@ class TelethonReadonlyPoc:
         except RuntimeError as exc:
             raise AgentSessionStorageNotConfigured(str(exc)) from exc
 
-    async def _client_or_create(self) -> TelegramClient:
-        if self._client is None:
-            self._require_persistent_storage()
-            owner_id = self._settings.secretary_owner_user_id
-            session_string = await asyncio.to_thread(self._session_store.load_session, owner_id)
-            self._client = TelegramClient(
-                StringSession(session_string or ""),
-                self._settings.telethon_api_id,
-                self._settings.telethon_api_hash,
-                system_version="UtilBot Render PoC",
-                device_model="UtilBot read-only PoC",
-                app_version="0.1",
+    async def _client_or_create(
+        self, account_user_id: int | None = None, *, include_disabled: bool = False,
+    ) -> TelegramClient:
+        self._require_persistent_storage()
+        owner_id = int(self._settings.secretary_owner_user_id)
+        account_id = owner_id if account_user_id is None else int(account_user_id)
+        if account_id == owner_id:
+            if self._client is None:
+                session_string = await asyncio.to_thread(self._session_store.load_session, owner_id)
+                self._client = self._new_client(session_string or "")
+                self._client_account_ids[id(self._client)] = owner_id
+            return self._client
+        client = self._account_clients.get(account_id)
+        if client is None:
+            session_string = await asyncio.to_thread(
+                self._session_store.load_linked_session, owner_id, account_id,
+                include_disabled=include_disabled,
             )
-        return self._client
+            if not session_string:
+                raise RuntimeError("Выбранный дополнительный Telegram-аккаунт отключён или не найден.")
+            client = self._new_client(session_string)
+            self._account_clients[account_id] = client
+            self._client_account_ids[id(client)] = account_id
+        return client
+
+    def _new_client(self, session_string: str) -> TelegramClient:
+        return TelegramClient(
+            StringSession(session_string),
+            self._settings.telethon_api_id,
+            self._settings.telethon_api_hash,
+            system_version="UtilBot Render PoC",
+            device_model="UtilBot Secretary Agent",
+            app_version="0.1",
+        )
+
+    async def _client_for_feature(self, feature: str) -> TelegramClient:
+        account_id = await asyncio.to_thread(
+            AgentSessionStore.account_for_feature,
+            self._settings.secretary_owner_user_id, feature,
+        )
+        return await self._client_or_create(account_id)
+
+    def _dialogs_for(self, client: TelegramClient) -> dict[int, Any]:
+        account_id = self._client_account_ids.get(id(client), int(self._settings.secretary_owner_user_id))
+        return self._dialogs_by_account.setdefault(account_id, {})
 
     async def _ensure_owner_session(self, client: TelegramClient):
         if not client.is_connected():
@@ -123,9 +156,10 @@ class TelethonReadonlyPoc:
         if not await client.is_user_authorized():
             return None
         user = await client.get_me()
-        if user is None or int(user.id) != self._settings.secretary_owner_user_id:
+        expected_user_id = self._client_account_ids.get(id(client), self._settings.secretary_owner_user_id)
+        if user is None or int(user.id) != expected_user_id:
             raise AgentSessionOwnerMismatch(
-                "Зашифрованная Telegram-сессия принадлежит другому аккаунту; доступ к ней остановлен."
+                "Зашифрованная Telegram-сессия не совпадает с выбранным аккаунтом; доступ к ней остановлен."
             )
         return user
 
@@ -147,6 +181,43 @@ class TelethonReadonlyPoc:
                 return "QR-вход уже запущен. Открой последнее QR-сообщение в этом чате."
             self._login_task = asyncio.create_task(self._run_qr_login(bot, chat_id))
             return "QR-вход запускается. Сейчас пришлю код для сканирования."
+
+    async def start_link_login(self, bot: Bot, chat_id: int) -> str:
+        """Authorize one additional owner-managed Telegram account via QR."""
+        async with self._operation_lock:
+            if not self.enabled:
+                return "Secretary Agent отключён в конфигурации сервиса."
+            self._require_persistent_storage()
+            if not await self.authorized():
+                return "Сначала подключи основной Telegram-аккаунт командой /telethonpoc."
+            owner_id = int(self._settings.secretary_owner_user_id)
+            accounts = await asyncio.to_thread(AgentSessionStore.list_telegram_accounts, owner_id)
+            if len(accounts) >= 10:
+                return "Достигнут лимит: можно подключить максимум 10 аккаунтов."
+            if self._login_task and not self._login_task.done():
+                return "Сейчас уже выполняется QR-вход. Дождись его завершения."
+            client = self._new_client("")
+            self._login_task = asyncio.create_task(self._run_qr_login(bot, chat_id, client, linked=True))
+            return "Запускаю QR-вход для дополнительного аккаунта."
+
+    async def validate_account_feature_access(
+        self, account_user_id: int, feature: str,
+    ) -> tuple[bool, str]:
+        """Require the selected account to see every group currently enabled for the agent."""
+        client = await self._client_or_create(int(account_user_id))
+        if not await self._ensure_owner_session(client):
+            return False, "Аккаунт не авторизован. Переподключи его через QR."
+        dialogs = await client.get_dialogs(limit=200)
+        visible = {int(dialog.id) for dialog in dialogs if dialog.is_group}
+        owner_id = int(self._settings.secretary_owner_user_id)
+        selected = await asyncio.to_thread(AgentSessionStore.selected_chat_ids, owner_id)
+        missing = selected - visible
+        if missing:
+            return False, f"Этот аккаунт не видит {len(missing)} выбранных групп. Добавь его в эти группы и повтори."
+        archive = await asyncio.to_thread(AgentArchiveStore.get_config, owner_id)
+        if feature in {"archive", "memory"} and archive and int(archive["archive_chat_id"]) not in visible:
+            return False, "Этот аккаунт не видит подключённый приватный архив. Добавь его в архивную группу."
+        return True, "Доступ к выбранным группам подтверждён."
 
     def waiting_for_2fa_password(self, user_id: int, chat_id: int) -> bool:
         future = self._password_future
@@ -189,18 +260,27 @@ class TelethonReadonlyPoc:
                 self._password_owner_id = None
                 self._password_chat_id = None
 
-    async def _finish_qr_login(self, bot: Bot, chat_id: int, client: TelegramClient, user) -> bool:
-        if user is None or int(user.id) != self._settings.secretary_owner_user_id:
+    async def _finish_qr_login(
+        self, bot: Bot, chat_id: int, client: TelegramClient, user, *, linked: bool = False,
+    ) -> bool:
+        is_valid_account = user is not None and (
+            int(user.id) != self._settings.secretary_owner_user_id if linked
+            else int(user.id) == self._settings.secretary_owner_user_id
+        )
+        if not is_valid_account:
             try:
                 await client.disconnect()
             except Exception:
                 logger.warning("Telethon connection cleanup failed after non-owner login")
             finally:
-                self._client = None
+                if not linked:
+                    self._client = None
             await bot.send_message(
                 chat_id,
-                "❌ Вошёл не тот Telegram-аккаунт. Данные не читались и сессия не сохранялась. "
-                "Я не отзывал вход в чужой аккаунт; при необходимости заверши этот сеанс в официальном Telegram.",
+                ("❌ Для дополнительного аккаунта выбери другой Telegram-профиль. Сессия не сохранена. "
+                 "Если это был не твой аккаунт, заверши его вход в официальном Telegram." if linked else
+                 "❌ Вошёл не тот Telegram-аккаунт. Данные не читались и сессия не сохранялась. "
+                 "Я не отзывал вход в чужой аккаунт; при необходимости заверши этот сеанс в официальном Telegram."),
             )
             return False
 
@@ -208,25 +288,40 @@ class TelethonReadonlyPoc:
         if not session_string:
             raise RuntimeError("Telethon did not produce a persistent session.")
         try:
-            await asyncio.to_thread(
-                self._session_store.save_session,
-                self._settings.secretary_owner_user_id,
-                user.id,
-                getattr(user, "username", None),
-                session_string,
-            )
+            if linked:
+                await asyncio.to_thread(
+                    self._session_store.save_linked_account,
+                    self._settings.secretary_owner_user_id,
+                    user.id,
+                    getattr(user, "username", None),
+                    getattr(user, "first_name", None),
+                    session_string,
+                )
+                self._account_clients[int(user.id)] = client
+                self._client_account_ids[id(client)] = int(user.id)
+            else:
+                await asyncio.to_thread(
+                    self._session_store.save_session,
+                    self._settings.secretary_owner_user_id,
+                    user.id,
+                    getattr(user, "username", None),
+                    session_string,
+                )
         except Exception:
             try:
                 await client.disconnect()
             finally:
-                self._client = None
+                if not linked:
+                    self._client = None
             raise
         label = " ".join(part for part in (user.first_name, user.last_name) if part)
         await bot.send_message(
             chat_id,
-            f"✅ Telegram-аккаунт авторизован{': ' + label if label else ''}.\n"
-            "Зашифрованная сессия сохранена в Turso и восстановится после перезапуска.\n"
-            "Теперь отправь /telethonpoc, чтобы выбрать группы.",
+            (f"✅ Дополнительный аккаунт подключён{': ' + label if label else ''} (ID {int(user.id)}).\n"
+             "Сессия зашифрована в Turso. Назначь ему функции через /telethonaccounts." if linked else
+             f"✅ Telegram-аккаунт авторизован{': ' + label if label else ''}.\n"
+             "Зашифрованная сессия сохранена в Turso и восстановится после перезапуска.\n"
+             "Теперь отправь /telethonpoc, чтобы выбрать группы."),
         )
         return True
 
@@ -255,11 +350,15 @@ class TelethonReadonlyPoc:
         except Exception as exc:
             logger.info("Telethon PoC QR cleanup failed (%s)", type(exc).__name__)
 
-    async def _run_qr_login(self, bot: Bot, chat_id: int) -> None:
-        client = await self._client_or_create()
+    async def _run_qr_login(
+        self, bot: Bot, chat_id: int, client: TelegramClient | None = None, *, linked: bool = False,
+    ) -> None:
+        client = client or await self._client_or_create()
         deadline = asyncio.get_running_loop().time() + self.LOGIN_TIMEOUT_SECONDS
         stage = "create_qr"
         try:
+            if not client.is_connected():
+                await client.connect()
             qr = await client.qr_login()
             while asyncio.get_running_loop().time() < deadline:
                 stage = "send_qr"
@@ -270,7 +369,7 @@ class TelethonReadonlyPoc:
                     await self._delete_qr(bot, chat_id)
                     stage = "verify_account"
                     stage = "serialize_session"
-                    await self._finish_qr_login(bot, chat_id, client, user)
+                    await self._finish_qr_login(bot, chat_id, client, user, linked=linked)
                     return
                 except asyncio.TimeoutError:
                     stage = "refresh_qr"
@@ -293,7 +392,7 @@ class TelethonReadonlyPoc:
                             user = await client.sign_in(password=entered_password)
                             entered_password = None
                             stage = "persist_2fa_session"
-                            await self._finish_qr_login(bot, chat_id, client, user)
+                            await self._finish_qr_login(bot, chat_id, client, user, linked=linked)
                             return
                         except PasswordHashInvalidError:
                             entered_password = None
@@ -323,14 +422,20 @@ class TelethonReadonlyPoc:
                 f"❌ Не удалось войти ({type(exc).__name__}). Повтори /telethonpoc; подробности без секретов в Render Logs.",
             )
         finally:
+            if linked and not any(existing is client for existing in self._account_clients.values()):
+                try:
+                    await client.disconnect()
+                except Exception:
+                    logger.info("Temporary linked-account client cleanup failed")
             self._login_task = None
 
     async def list_groups(self) -> list[tuple[int, str]]:
-        client = await self._client_or_create()
+        client = await self._client_for_feature("analysis")
         if not await self._ensure_owner_session(client):
             return []
         dialogs = await client.get_dialogs(limit=200)
-        self._dialogs.clear()
+        account_dialogs = self._dialogs_for(client)
+        account_dialogs.clear()
         groups: list[tuple[int, str]] = []
         for dialog in dialogs:
             entity = dialog.entity
@@ -338,7 +443,7 @@ class TelethonReadonlyPoc:
             if not dialog.is_group:
                 continue
             marked_id = int(dialog.id)
-            self._dialogs[marked_id] = entity
+            account_dialogs[marked_id] = entity
             title = (dialog.name or f"Группа {marked_id}").strip()
             groups.append((marked_id, title[:48]))
         # Keep all groups from the dialog window. The Secretary UI paginates
@@ -347,10 +452,10 @@ class TelethonReadonlyPoc:
         return groups
 
     async def recent_messages(self, group_id: int) -> tuple[str, list[dict[str, Any]]]:
-        client = await self._client_or_create()
+        client = await self._client_for_feature("analysis")
         if not await self._ensure_owner_session(client):
             raise RuntimeError("Telegram account is not authorized.")
-        entity = self._dialogs.get(group_id)
+        entity = self._dialogs_for(client).get(group_id)
         if entity is None:
             raise ValueError("Список групп устарел. Открой /telethonpoc ещё раз.")
         messages = await client.get_messages(entity, limit=10)
@@ -368,7 +473,10 @@ class TelethonReadonlyPoc:
         return str(getattr(entity, "title", "Группа")), result
 
     def group_title(self, group_id: int) -> str:
-        entity = self._dialogs.get(int(group_id))
+        entity = next((
+            dialogs[int(group_id)] for dialogs in self._dialogs_by_account.values()
+            if int(group_id) in dialogs
+        ), None)
         if entity is None:
             raise ValueError("Список групп устарел. Открой /telethonpoc ещё раз.")
         return str(getattr(entity, "title", "Группа"))[:200]
@@ -389,10 +497,10 @@ class TelethonReadonlyPoc:
         await self._require_agent_active()
         if isinstance(archive_chat_id, bool) or not isinstance(archive_chat_id, int):
             raise ValueError("Invalid archive group ID.")
-        client = await self._client_or_create()
+        client = await self._client_for_feature("archive")
         if not await self._ensure_owner_session(client):
             raise RuntimeError("Telegram account is not authorized.")
-        entity = self._dialogs.get(archive_chat_id)
+        entity = self._dialogs_for(client).get(archive_chat_id)
         if entity is None:
             entity = await client.get_entity(archive_chat_id)
         if not isinstance(entity, (Chat, Channel)):
@@ -421,7 +529,7 @@ class TelethonReadonlyPoc:
     async def _delete_archive_copies(self, archive_ids: dict[int, list[int]]) -> int:
         if not archive_ids:
             return 0
-        client = await self._client_or_create()
+        client = await self._client_for_feature("archive")
         if not await self._ensure_owner_session(client):
             raise RuntimeError("Подключи Telegram-аккаунт перед удалением архивных копий.")
         return await delete_archive_copies(client, archive_ids)
@@ -431,7 +539,7 @@ class TelethonReadonlyPoc:
         unresolved = await asyncio.to_thread(AgentArchiveStore.unresolved_copies, peer_id)
         if not unresolved:
             return 0
-        client = await self._client_or_create()
+        client = await self._client_for_feature("archive")
         if not await self._ensure_owner_session(client):
             raise RuntimeError("Telegram-сессия нужна для сверки неопределённых архивных копий.")
         entities: dict[int, Any] = {}
@@ -499,35 +607,53 @@ class TelethonReadonlyPoc:
                 config = await asyncio.to_thread(AgentArchiveStore.get_config, owner_id)
                 if config and config.get("test_message_id"):
                     archive_ids.setdefault(int(config["archive_chat_id"]), []).append(int(config["test_message_id"]))
-                # Keep the authorized client until archive copies are deleted;
-                # logging out first would remove the only credential able to delete them.
+                # Keep all assigned Telegram credentials until archive copies are deleted.
                 deleted = await self._delete_archive_copies(archive_ids)
-                client = await self._client_or_create()
-                if not await self._ensure_owner_session(client):
-                    raise RuntimeError("Не удалось подтвердить Telegram-сессию; указатели сохранены для повтора.")
-                session_revoked = bool(await client.log_out())
-                if not session_revoked:
-                    raise RuntimeError("Telegram не подтвердил отзыв сессии; очистка не завершена.")
+                session_revoked, session_was_authorized = await self._revoke_all_telegram_sessions(owner_id)
                 self._client = None
-                self._dialogs.clear()
+                self._account_clients.clear()
+                self._client_account_ids.clear()
+                self._dialogs_by_account.clear()
                 await asyncio.to_thread(AgentSessionStore.delete_session, owner_id)
                 await asyncio.to_thread(AgentSessionStore.clear_all_agent_data, owner_id)
-        return {"deleted_archive_messages": deleted, "session_revoked": session_revoked}
+        return {
+            "deleted_archive_messages": deleted, "session_revoked": session_revoked,
+            "session_was_authorized": session_was_authorized,
+        }
 
     async def revoke_telegram_session(self) -> dict[str, bool]:
         owner_id = int(self._settings.secretary_owner_user_id)
         await asyncio.to_thread(AgentSessionStore.disable_all_modes, owner_id)
         async with AGENT_TASK_LOCK:
             async with self._operation_lock:
-                client = await self._client_or_create()
-                authorized = bool(await self._ensure_owner_session(client))
-                session_revoked = bool(await client.log_out()) if authorized else False
-                if not session_revoked:
-                    raise RuntimeError("Telegram не подтвердил отзыв сессии; локальная сессия сохранена.")
+                session_revoked, session_was_authorized = await self._revoke_all_telegram_sessions(owner_id)
                 self._client = None
-                self._dialogs.clear()
+                self._account_clients.clear()
+                self._client_account_ids.clear()
+                self._dialogs_by_account.clear()
                 await asyncio.to_thread(AgentSessionStore.delete_session, owner_id)
-        return {"session_revoked": session_revoked, "session_was_authorized": authorized}
+        return {"session_revoked": session_revoked, "session_was_authorized": session_was_authorized}
+
+    async def _revoke_all_telegram_sessions(self, owner_id: int) -> tuple[bool, bool]:
+        accounts = await asyncio.to_thread(AgentSessionStore.list_telegram_accounts, owner_id)
+        if not accounts:
+            raise RuntimeError("Подключённые Telegram-сессии не найдены; локальные указатели сохранены.")
+        authorized_any = False
+        for account in accounts:
+            account_id = int(account["telegram_user_id"])
+            client = await self._client_or_create(account_id, include_disabled=True)
+            if not client.is_connected():
+                await client.connect()
+            if not await client.is_user_authorized():
+                # Telegram has already invalidated this credential; it is safe to
+                # remove locally after all still-authorized sessions are revoked.
+                continue
+            authorized_any = True
+            if not await self._ensure_owner_session(client):
+                raise RuntimeError("Telegram-сессия не совпадает с аккаунтом; все локальные сведения сохранены.")
+            if not await client.log_out():
+                raise RuntimeError("Telegram не подтвердил отзыв одной из сессий; локальные сведения сохранены.")
+        return True, authorized_any
 
     async def archive_selected_message(self, peer_id: int, message_id: int) -> dict[str, Any]:
         """Copy one selected-group message to the private archive, without blind retries."""
@@ -542,15 +668,16 @@ class TelethonReadonlyPoc:
         if not config:
             raise RuntimeError("Private archive is not configured.")
 
-        client = await self._client_or_create()
+        client = await self._client_for_feature("archive")
         async with self._operation_lock:
             await self._require_agent_active()
             if not await self._ensure_owner_session(client):
                 raise RuntimeError("Telegram account is not authorized.")
-            source_entity = self._dialogs.get(int(peer_id))
+            account_dialogs = self._dialogs_for(client)
+            source_entity = account_dialogs.get(int(peer_id))
             if source_entity is None:
                 source_entity = await client.get_entity(int(peer_id))
-                self._dialogs[int(peer_id)] = source_entity
+                account_dialogs[int(peer_id)] = source_entity
             archive_entity = await client.get_entity(int(config["archive_chat_id"]))
             source_key = hashlib.sha256(f"{int(peer_id)}:{int(message_id)}".encode("ascii")).hexdigest()[:24]
             marker = f"AGENTARCHIVE{source_key}"
@@ -692,12 +819,13 @@ class TelethonReadonlyPoc:
         try:
             client = AgentClient(self._settings.chatgpt_agent_url, self._settings.chatgpt_agent_token,
                                  request_budget_enabled=None)
-            telegram_client = await self._client_or_create()
+            telegram_client = await self._client_for_feature("analysis")
             for peer_id, message_id in items:
-                entity = self._dialogs.get(peer_id)
+                account_dialogs = self._dialogs_for(telegram_client)
+                entity = account_dialogs.get(peer_id)
                 if entity is None:
                     entity = await telegram_client.get_entity(peer_id)
-                    self._dialogs[peer_id] = entity
+                    account_dialogs[peer_id] = entity
                 entities[peer_id] = entity
             for peer_id in {peer for peer, _ in items}:
                 peer_items = [(peer, mid) for peer, mid in items if peer == peer_id]
@@ -840,15 +968,16 @@ class TelethonReadonlyPoc:
         claimed = await asyncio.to_thread(AgentActionStore.claim_for_send, action_id, owner_id)
         if claimed["status"] != "claimed":
             return str(claimed["status"])
-        client = await self._client_or_create()
+        client = await self._client_for_feature("replies")
         try:
             await self._require_agent_active()
             if not await self._ensure_owner_session(client):
                 raise RuntimeError("Telegram account is not authorized.")
-            entity = self._dialogs.get(peer_id)
+            account_dialogs = self._dialogs_for(client)
+            entity = account_dialogs.get(peer_id)
             if entity is None:
                 entity = await client.get_entity(peer_id)
-                self._dialogs[peer_id] = entity
+                account_dialogs[peer_id] = entity
             sent = await client.send_message(entity, text, reply_to=message_id)
             await asyncio.to_thread(AgentActionStore.finish, action_id, "sent", int(sent.id))
             return "sent"
@@ -870,7 +999,7 @@ class TelethonReadonlyPoc:
         if not items:
             return
         modes = await asyncio.to_thread(AgentSessionStore.group_action_modes, owner_id)
-        client = await self._client_or_create()
+        client = await self._client_for_feature("reactions")
         if not await self._ensure_owner_session(client):
             for peer_id, message_id in items:
                 await asyncio.to_thread(AgentSessionStore.finish_reaction, peer_id, message_id, "failed")
@@ -882,10 +1011,11 @@ class TelethonReadonlyPoc:
                     await asyncio.to_thread(AgentSessionStore.finish_reaction, peer_id, message_id, "off")
                     continue
                 policy.require("send_reaction", autonomous=True)
-                entity = self._dialogs.get(peer_id)
+                account_dialogs = self._dialogs_for(client)
+                entity = account_dialogs.get(peer_id)
                 if entity is None:
                     entity = await client.get_entity(peer_id)
-                    self._dialogs[peer_id] = entity
+                    account_dialogs[peer_id] = entity
                 reaction_emoji = AUTO_REACTION_POOL[(abs(peer_id) + int(message_id)) % len(AUTO_REACTION_POOL)]
                 await client(functions.messages.SendReactionRequest(
                     peer=entity, msg_id=message_id,
@@ -925,8 +1055,9 @@ class TelethonReadonlyPoc:
         source_ids = [int(value) for value in job["source_message_ids"]]
         marker_digest = hashlib.sha256(f"{owner_id}:{peer_id}:{digest_day}".encode("ascii")).hexdigest()[:24]
         marker = f"AGENTDIGEST{marker_digest}"
-        telegram = await self._client_or_create()
-        entity = self._dialogs.get(peer_id)
+        telegram = await self._client_for_feature("archive")
+        account_dialogs = self._dialogs_for(telegram)
+        entity = account_dialogs.get(peer_id)
         send_started = False
         try:
             await self._require_agent_active()
@@ -934,7 +1065,7 @@ class TelethonReadonlyPoc:
                 raise RuntimeError("Telegram account is not authorized.")
             if entity is None:
                 entity = await telegram.get_entity(peer_id)
-                self._dialogs[peer_id] = entity
+                account_dialogs[peer_id] = entity
             archive = await telegram.get_entity(int(archive_config["archive_chat_id"]))
             if job.get("previous_status") == "processing":
                 matches = [item async for item in telegram.iter_messages(archive, search=marker, limit=3)]
@@ -1069,7 +1200,7 @@ class TelethonReadonlyPoc:
         config = await asyncio.to_thread(AgentArchiveStore.get_config, owner_id)
         if not config:
             raise RuntimeError("Сначала подключи приватную группу в разделе «Архив».")
-        client = await self._client_or_create()
+        client = await self._client_for_feature("memory")
         if not await self._ensure_owner_session(client):
             raise RuntimeError("Telegram account is not authorized.")
         archive = await client.get_entity(int(config["archive_chat_id"]))
@@ -1111,7 +1242,7 @@ class TelethonReadonlyPoc:
         refs = await asyncio.to_thread(AgentMemoryStore.list_refs, scope_type, scope_key, 200)
         if not refs:
             return []
-        client = await self._client_or_create()
+        client = await self._client_for_feature("memory")
         if not await self._ensure_owner_session(client):
             raise RuntimeError("Telegram account is not authorized.")
         archive_ids = {int(ref["archive_chat_id"]) for ref in refs}
@@ -1164,13 +1295,14 @@ class TelethonReadonlyPoc:
         )
         if int(peer_id) not in selected:
             raise PermissionError("Group is not selected by the owner.")
-        client = await self._client_or_create()
+        client = await self._client_for_feature("analysis")
         if not await self._ensure_owner_session(client):
             raise RuntimeError("Telegram account is not authorized.")
-        entity = self._dialogs.get(int(peer_id))
+        account_dialogs = self._dialogs_for(client)
+        entity = account_dialogs.get(int(peer_id))
         if entity is None:
             entity = await client.get_entity(int(peer_id))
-            self._dialogs[int(peer_id)] = entity
+            account_dialogs[int(peer_id)] = entity
         source = await client.get_messages(entity, ids=int(message_id))
         if source is None:
             raise ValueError("Source message no longer exists.")
@@ -1218,14 +1350,16 @@ class TelethonReadonlyPoc:
             return {"status": "already_sent", "message_id": claimed.get("remote_message_id")}
         if claimed["status"] != "claimed":
             return {"status": claimed["status"]}
-        client = await self._client_or_create()
+        send_feature = "replies" if stored["action_type"] == "reply" else "reactions"
+        client = await self._client_for_feature(send_feature)
         try:
             if not await self._ensure_owner_session(client):
                 raise RuntimeError("Telegram account is not authorized.")
-            entity = self._dialogs.get(int(claimed["source_peer_id"]))
+            account_dialogs = self._dialogs_for(client)
+            entity = account_dialogs.get(int(claimed["source_peer_id"]))
             if entity is None:
                 entity = await client.get_entity(int(claimed["source_peer_id"]))
-                self._dialogs[int(claimed["source_peer_id"])] = entity
+                account_dialogs[int(claimed["source_peer_id"])] = entity
             if claimed["action_type"] == "reply":
                 sent = await client.send_message(
                     entity, claimed["payload"]["text"], reply_to=int(claimed["source_message_id"]),
@@ -1261,13 +1395,14 @@ class TelethonReadonlyPoc:
         )
         if group_id not in selected:
             raise PermissionError("Group is not in the owner's selected list.")
-        client = await self._client_or_create()
+        client = await self._client_for_feature("analysis")
         if not await self._ensure_owner_session(client):
             raise RuntimeError("Telegram account is not authorized.")
-        entity = self._dialogs.get(group_id)
+        account_dialogs = self._dialogs_for(client)
+        entity = account_dialogs.get(group_id)
         if entity is None:
             entity = await client.get_entity(group_id)
-            self._dialogs[group_id] = entity
+            account_dialogs[group_id] = entity
         results = []
         async for message in client.iter_messages(entity, search=query, limit=limit):
             if bool(getattr(message, "out", False)):
@@ -1291,13 +1426,14 @@ class TelethonReadonlyPoc:
         )
         if group_id not in selected:
             raise PermissionError("Group is not in the owner's selected list.")
-        client = await self._client_or_create()
+        client = await self._client_for_feature("analysis")
         if not await self._ensure_owner_session(client):
             raise RuntimeError("Telegram account is not authorized.")
-        entity = self._dialogs.get(group_id)
+        account_dialogs = self._dialogs_for(client)
+        entity = account_dialogs.get(group_id)
         if entity is None:
             entity = await client.get_entity(group_id)
-            self._dialogs[group_id] = entity
+            account_dialogs[group_id] = entity
         target = await client.get_messages(entity, ids=message_id)
         if target is None:
             return {"status": "missing", "chat_id": group_id, "message_id": message_id}
@@ -1346,21 +1482,22 @@ class TelethonReadonlyPoc:
         if group_id not in selected_ids:
             raise PermissionError("Group is not in the owner's selected list.")
 
-        entity = self._dialogs.get(group_id)
+        account_dialogs = self._dialogs_for(client)
+        entity = account_dialogs.get(group_id)
         if entity is None:
             await self.list_groups()
-            entity = self._dialogs.get(group_id)
+            entity = account_dialogs.get(group_id)
         if entity is None:
-            client = await self._client_or_create()
+            client = await self._client_for_feature("analysis")
             if not client.is_connected():
                 await client.connect()
             try:
                 entity = await client.get_entity(group_id)
             except Exception as exc:
                 raise ValueError("Selected group is no longer accessible from this Telegram account.") from exc
-            self._dialogs[group_id] = entity
+            account_dialogs[group_id] = entity
 
-        client = await self._client_or_create()
+        client = await self._client_for_feature("analysis")
         if not await self._ensure_owner_session(client):
             raise RuntimeError("Telegram account is not authorized.")
         result = await read_history_page(
@@ -1395,7 +1532,7 @@ class TelethonReadonlyPoc:
             # Existing deployments may contain old copy rows without indexed
             # text. Page through a bounded Telegram search and persist every
             # matching linked copy so subsequent pages come from Turso.
-            client = await self._client_or_create()
+            client = await self._client_for_feature("archive")
             if not await self._ensure_owner_session(client):
                 raise RuntimeError("Telegram account is not authorized.")
             archive_entity = await client.get_entity(int(config["archive_chat_id"]))
@@ -1462,13 +1599,14 @@ class TelethonReadonlyPoc:
         archive = await asyncio.to_thread(AgentArchiveStore.get_config, owner_id)
         if not archive:
             raise RuntimeError("Сначала подключи приватную группу в разделе «Архив».")
-        client = await self._client_or_create()
+        client = await self._client_for_feature("archive")
         if not await self._ensure_owner_session(client):
             raise RuntimeError("Telegram account is not authorized.")
-        entity = self._dialogs.get(int(peer_id))
+        account_dialogs = self._dialogs_for(client)
+        entity = account_dialogs.get(int(peer_id))
         if entity is None:
             entity = await client.get_entity(int(peer_id))
-            self._dialogs[int(peer_id)] = entity
+            account_dialogs[int(peer_id)] = entity
         cutoff = datetime.now(timezone.utc) - timedelta(days=int(days))
         progress = await asyncio.to_thread(AgentTaskStore.get_task_metadata, task_id) if task_id else {}
         cursor_id = max(0, int(progress.get("cursor_message_id") or 0))
@@ -1534,11 +1672,11 @@ class TelethonReadonlyPoc:
         return counts
 
     async def wait_for_one_message(self, group_id: int) -> dict[str, Any] | None:
-        client = await self._client_or_create()
+        client = await self._client_for_feature("analysis")
         async with self._operation_lock:
             if not await self._ensure_owner_session(client):
                 raise RuntimeError("Сессия закончилась. Отправь /telethonpoc для нового QR-входа.")
-            entity = self._dialogs.get(group_id)
+            entity = self._dialogs_for(client).get(group_id)
             if entity is None:
                 raise ValueError("Список групп устарел. Открой /telethonpoc ещё раз.")
 
@@ -1576,6 +1714,7 @@ class TelethonReadonlyPoc:
     async def monitor_selected_groups(self) -> None:
         """Persist only lightweight metadata for new messages in opted-in groups."""
         client: TelegramClient | None = None
+        handler_client: TelegramClient | None = None
         handler = None
         monitored_ids: set[int] = set()
         pending_metadata: deque[tuple[int, dict[str, Any]]] = deque(maxlen=1000)
@@ -1586,8 +1725,9 @@ class TelethonReadonlyPoc:
             try:
                 emergency_stop = await asyncio.to_thread(AgentSessionStore.emergency_stopped)
                 if not self._settings.agent_enabled or not self.enabled or emergency_stop:
-                    if client and handler:
-                        client.remove_event_handler(handler)
+                    if handler_client and handler:
+                        handler_client.remove_event_handler(handler)
+                        handler_client = None
                         handler = None
                         monitored_ids.clear()
                     await asyncio.sleep(10)
@@ -1600,14 +1740,22 @@ class TelethonReadonlyPoc:
                 if not desired_ids:
                     pending_metadata.clear()
                     catchup_remaining.clear()
-                    if client and handler:
-                        client.remove_event_handler(handler)
+                    if handler_client and handler:
+                        handler_client.remove_event_handler(handler)
+                        handler_client = None
                         handler = None
                         monitored_ids.clear()
                     await asyncio.sleep(10)
                     continue
 
-                client = await self._client_or_create()
+                client = await self._client_for_feature("monitor")
+                if handler and handler_client is not client:
+                    handler_client.remove_event_handler(handler)
+                    handler = None
+                    handler_client = None
+                    monitored_ids.clear()
+                    for peer_id in desired_ids:
+                        catchup_remaining[peer_id] = max(catchup_remaining.get(peer_id, 0), 500)
                 reconnected = not client.is_connected()
                 if not client.is_connected():
                     await client.connect()
@@ -1615,13 +1763,15 @@ class TelethonReadonlyPoc:
                     for peer_id in desired_ids:
                         catchup_remaining[peer_id] = max(catchup_remaining.get(peer_id, 0), 500)
                 if reconnected and handler:
-                    client.remove_event_handler(handler)
+                    (handler_client or client).remove_event_handler(handler)
                     handler = None
+                    handler_client = None
                     monitored_ids.clear()
                 if not await self._ensure_owner_session(client):
                     if handler:
-                        client.remove_event_handler(handler)
+                        (handler_client or client).remove_event_handler(handler)
                         handler = None
+                        handler_client = None
                         monitored_ids.clear()
                     await asyncio.sleep(15)
                     continue
@@ -1630,8 +1780,9 @@ class TelethonReadonlyPoc:
                     for peer_id in desired_ids - monitored_ids:
                         catchup_remaining.setdefault(peer_id, 500)
                     if handler:
-                        client.remove_event_handler(handler)
+                        (handler_client or client).remove_event_handler(handler)
                         handler = None
+                        handler_client = None
                     dialogs = await client.get_dialogs(limit=200)
                     by_id = {int(dialog.id): dialog.entity for dialog in dialogs if dialog.is_group}
                     entity_by_peer: dict[int, Any] = {}
@@ -1673,6 +1824,7 @@ class TelethonReadonlyPoc:
 
                     handler = capture
                     client.add_event_handler(handler, events.NewMessage(chats=list(entity_by_peer.values())))
+                    handler_client = client
                     monitored_ids = desired_ids
                     checkpoints = await asyncio.to_thread(AgentSessionStore.monitoring_checkpoints, owner_id)
                     for peer_id, entity in entity_by_peer.items():
@@ -1706,9 +1858,10 @@ class TelethonReadonlyPoc:
                         catchup_remaining.pop(peer_id, None)
                         continue
                     try:
-                        entity = self._dialogs.get(peer_id) or await client.get_entity(peer_id)
-                        if peer_id not in self._dialogs:
-                            self._dialogs[peer_id] = entity
+                        account_dialogs = self._dialogs_for(client)
+                        entity = account_dialogs.get(peer_id) or await client.get_entity(peer_id)
+                        if peer_id not in account_dialogs:
+                            account_dialogs[peer_id] = entity
                         checkpoint = int(checkpoints.get(peer_id, 0))
                         if checkpoint <= 0:
                             continue
@@ -1774,13 +1927,63 @@ class TelethonReadonlyPoc:
                     if await asyncio.to_thread(AgentSessionStore.scheduled_summaries_enabled):
                         await self.process_daily_digest(owner_id)
             except asyncio.CancelledError:
-                if client and handler:
-                    client.remove_event_handler(handler)
+                if handler_client and handler:
+                    handler_client.remove_event_handler(handler)
                 raise
             except Exception as exc:
                 logger.warning("Agent monitor iteration failed (%s)", type(exc).__name__)
                 seconds = getattr(exc, "seconds", None)
                 await asyncio.sleep(max(5, min(300, int(seconds) + 1)) if seconds else 15)
+
+    async def disable_linked_account(self, account_user_id: int) -> bool:
+        owner_id = int(self._settings.secretary_owner_user_id)
+        disabled = await asyncio.to_thread(
+            AgentSessionStore.set_linked_account_enabled, owner_id, int(account_user_id), False,
+        )
+        client = self._account_clients.pop(int(account_user_id), None)
+        if client is not None:
+            self._client_account_ids.pop(id(client), None)
+            try:
+                await client.disconnect()
+            except Exception as exc:
+                logger.info("Linked Telegram account disconnect failed (%s)", type(exc).__name__)
+        return disabled
+
+    async def enable_linked_account(self, account_user_id: int) -> bool:
+        return await asyncio.to_thread(
+            AgentSessionStore.set_linked_account_enabled,
+            self._settings.secretary_owner_user_id, int(account_user_id), True,
+        )
+
+    def account_connected(self, account_user_id: int) -> bool:
+        account_user_id = int(account_user_id)
+        client = self._client if account_user_id == int(self._settings.secretary_owner_user_id) else self._account_clients.get(account_user_id)
+        return bool(client and client.is_connected())
+
+    async def remove_linked_account(self, account_user_id: int) -> bool:
+        owner_id, account_user_id = int(self._settings.secretary_owner_user_id), int(account_user_id)
+        client = await self._client_or_create(account_user_id, include_disabled=True)
+        if not client.is_connected():
+            await client.connect()
+        if not await client.is_user_authorized():
+            try:
+                await client.disconnect()
+            except Exception as exc:
+                logger.info("Expired linked Telegram account disconnect failed (%s)", type(exc).__name__)
+            self._account_clients.pop(account_user_id, None)
+            self._client_account_ids.pop(id(client), None)
+            return await asyncio.to_thread(
+                AgentSessionStore.remove_linked_account, owner_id, account_user_id,
+            )
+        if await self._ensure_owner_session(client):
+            if not await client.log_out():
+                raise RuntimeError("Telegram не подтвердил отзыв сессии; аккаунт и настройки сохранены.")
+        removed = await asyncio.to_thread(
+            AgentSessionStore.remove_linked_account, owner_id, account_user_id,
+        )
+        self._account_clients.pop(account_user_id, None)
+        self._client_account_ids.pop(id(client), None)
+        return removed
 
     async def close(self) -> None:
         login_task = self._login_task
@@ -1796,4 +1999,11 @@ class TelethonReadonlyPoc:
             except Exception as exc:
                 logger.info("Telethon PoC disconnect failed (%s)", type(exc).__name__)
             self._client = None
-        self._dialogs.clear()
+        for account_id, client in list(self._account_clients.items()):
+            try:
+                await client.disconnect()
+            except Exception as exc:
+                logger.info("Linked Telegram account %s disconnect failed (%s)", account_id, type(exc).__name__)
+        self._account_clients.clear()
+        self._client_account_ids.clear()
+        self._dialogs_by_account.clear()

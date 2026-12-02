@@ -1942,7 +1942,8 @@ async def help_handler(message: Message):
         "/restore — ответить этой командой на сообщение со снимком.\n"
         "/drive_backup — сохранить снимок базы в Google Drive.\n"
         "/drive_backups — список копий Drive и восстановление.\n"
-        "/status — проверить состояние и дату последнего снимка.",
+        "/status — проверить состояние и дату последнего снимка.\n"
+        "/telethonaccounts — подключить до 10 Telegram-аккаунтов и назначить им функции агента.",
         reply_markup=main_menu_keyboard(),
     )
 
@@ -2041,6 +2042,7 @@ async def _show_telethon_groups(target: Message | CallbackQuery, page: int = 0) 
         navigation.append(InlineKeyboardButton(text="➡️", callback_data=f"telethonpoc:groups_page:{page + 1}"))
     if navigation:
         rows.append(navigation)
+    rows.append([InlineKeyboardButton(text="👥 Аккаунты Secretary", callback_data="telethonaccounts:menu")])
     keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
     text = (
         f"Группы из последних диалогов: {len(groups)} · страница {page + 1}/{page_count}. Выбери группу, чтобы посмотреть сообщения "
@@ -2189,6 +2191,157 @@ async def telethon_readonly_poc_callback(callback: CallbackQuery):
     except Exception as exc:
         logging.warning("Telethon PoC action failed (%s)", type(exc).__name__)
         await callback.message.answer(f"❌ Действие не выполнено ({type(exc).__name__}). Отправь /telethonpoc.")
+
+
+_AGENT_ACCOUNT_FEATURE_LABELS = {
+    "monitor": "Мониторинг групп",
+    "reactions": "Реакции",
+    "archive": "Архив и бэкофилл",
+    "analysis": "Чтение и AI-анализ",
+    "replies": "Отправка ответов",
+    "memory": "Память",
+}
+
+
+async def _show_telethon_accounts(target: Message | CallbackQuery) -> None:
+    owner_id = int(settings.secretary_owner_user_id)
+    accounts = await asyncio.to_thread(AgentSessionStore.list_telegram_accounts, owner_id)
+    rows = []
+    for account in accounts:
+        account_id = int(account["telegram_user_id"])
+        is_primary = account_id == owner_id
+        enabled = bool(account.get("enabled", 1))
+        label = account.get("first_name") or account.get("telegram_username") or str(account_id)
+        marker = "⭐" if is_primary else ("⏸" if not enabled else ("🟢" if telethon_readonly_poc.account_connected(account_id) else "💾"))
+        rows.append([InlineKeyboardButton(
+            text=f"{marker} {str(label)[:32]} · {account_id}",
+            callback_data=f"telethonaccounts:account:{account_id}",
+        )])
+    if len(accounts) < 10:
+        rows.append([InlineKeyboardButton(text="➕ Добавить аккаунт по QR", callback_data="telethonaccounts:add")])
+    markup = InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+    text = (
+        f"👥 Telegram-аккаунты Secretary: {len(accounts)}/10\n\n"
+        "Выбери аккаунт, чтобы назначить ему функции. Один аккаунт может отвечать за несколько функций. "
+        "Аккаунт должен состоять во всех выбранных группах; для архивных функций ему также нужен доступ к приватному архиву."
+    )
+    if isinstance(target, CallbackQuery) and target.message:
+        await target.message.edit_text(text, reply_markup=markup)
+    else:
+        await target.answer(text, reply_markup=markup)
+
+
+@dp.message(Command("telethonaccounts"))
+async def telethon_accounts_command(message: Message):
+    if not _is_telethon_poc_owner(message):
+        return
+    await _show_telethon_accounts(message)
+
+
+@dp.callback_query(F.data.startswith("telethonaccounts:"))
+async def telethon_accounts_callback(callback: CallbackQuery):
+    if not _is_telethon_poc_owner(callback):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await callback.answer()
+    if not callback.message:
+        return
+    parts = (callback.data or "").split(":")
+    owner_id = int(settings.secretary_owner_user_id)
+    try:
+        action = parts[1] if len(parts) > 1 else ""
+        if action == "menu":
+            await _show_telethon_accounts(callback)
+            return
+        if action == "add":
+            status = await telethon_readonly_poc.start_link_login(bot, callback.message.chat.id)
+            await callback.message.answer(status)
+            return
+        if action == "account" and len(parts) == 3:
+            account_id = int(parts[2])
+            account = next((
+                row for row in await asyncio.to_thread(AgentSessionStore.list_telegram_accounts, owner_id)
+                if int(row["telegram_user_id"]) == account_id
+            ), None)
+            if account is None:
+                await callback.message.answer("Аккаунт уже удалён или не найден.")
+                return
+            primary = account_id == owner_id
+            features = []
+            enabled = bool(account.get("enabled", 1))
+            if primary or enabled:
+                for feature, label in _AGENT_ACCOUNT_FEATURE_LABELS.items():
+                    current = await asyncio.to_thread(AgentSessionStore.account_for_feature, owner_id, feature)
+                    prefix = "✅ " if current == account_id else ""
+                    features.append([InlineKeyboardButton(
+                        text=f"{prefix}{label}",
+                        callback_data=f"telethonaccounts:feature:{feature}:{account_id}",
+                    )])
+            if not primary:
+                features.append([InlineKeyboardButton(
+                    text="⏸ Выключить" if enabled else "▶️ Включить",
+                    callback_data=f"telethonaccounts:toggle:{account_id}:{0 if enabled else 1}",
+                )])
+                features.append([InlineKeyboardButton(
+                    text="🗑 Удалить и отозвать сессию",
+                    callback_data=f"telethonaccounts:remove_confirm:{account_id}",
+                )])
+            features.append([InlineKeyboardButton(text="⬅️ К аккаунтам", callback_data="telethonaccounts:menu")])
+            connected = telethon_readonly_poc.account_connected(account_id)
+            status = "основной" if primary else (
+                "выключен" if not account.get("enabled", 1) else
+                ("соединение активно" if connected else "сессия сохранена, подключается по запросу")
+            )
+            await callback.message.edit_text(
+                f"Аккаунт {account.get('first_name') or account.get('telegram_username') or account_id} · {account_id}\n"
+                f"Статус: {status}.\n\nВыбери функцию, которую будет выполнять этот аккаунт. "
+                + ("Назначение действует для всех выбранных групп." if enabled or primary else "Включи аккаунт, чтобы назначать ему функции."),
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=features),
+            )
+            return
+        if action == "feature" and len(parts) == 4:
+            feature, account_id = parts[2], int(parts[3])
+            if feature not in _AGENT_ACCOUNT_FEATURE_LABELS:
+                raise ValueError("Неизвестная функция.")
+            valid, reason = await telethon_readonly_poc.validate_account_feature_access(account_id, feature)
+            if not valid:
+                await callback.message.answer(f"❌ {reason}")
+                return
+            await asyncio.to_thread(AgentSessionStore.set_account_feature, owner_id, feature, account_id)
+            await callback.message.answer(f"✅ {reason} Функция «{_AGENT_ACCOUNT_FEATURE_LABELS[feature]}» назначена.")
+            await _show_telethon_accounts(callback)
+            return
+        if action == "toggle" and len(parts) == 4:
+            account_id, enable = int(parts[2]), bool(int(parts[3]))
+            if enable:
+                await telethon_readonly_poc.enable_linked_account(account_id)
+                text = "Аккаунт включён."
+            else:
+                await telethon_readonly_poc.disable_linked_account(account_id)
+                text = "Аккаунт выключен, назначения функций сброшены."
+            await callback.message.answer(text)
+            await _show_telethon_accounts(callback)
+            return
+        if action == "remove_confirm" and len(parts) == 3:
+            account_id = int(parts[2])
+            await callback.message.edit_text(
+                "Удалить зашифрованную сессию этого аккаунта и отозвать её в Telegram? "
+                "Назначения функций будут сброшены.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="Да, удалить и отозвать", callback_data=f"telethonaccounts:remove:{account_id}")],
+                    [InlineKeyboardButton(text="Отмена", callback_data=f"telethonaccounts:account:{account_id}")],
+                ]),
+            )
+            return
+        if action == "remove" and len(parts) == 3:
+            removed = await telethon_readonly_poc.remove_linked_account(int(parts[2]))
+            await callback.message.answer("✅ Аккаунт удалён и сессия отозвана." if removed else "Аккаунт не найден.")
+            await _show_telethon_accounts(callback)
+            return
+        await callback.message.answer("Кнопка устарела. Открой /telethonaccounts.")
+    except Exception as exc:
+        logging.warning("Secretary account action failed (%s)", type(exc).__name__)
+        await callback.message.answer(f"❌ Не удалось выполнить действие ({type(exc).__name__}).")
 
 
 @dp.message(Command("telethonpocstop"))
@@ -4150,6 +4303,7 @@ async def main():
             BotCommand(command="drive_backup", description="Копия базы в Google Drive"),
             BotCommand(command="drive_backups", description="Копии и восстановление из Drive"),
             BotCommand(command="status", description="Состояние бота и резервных копий"),
+            BotCommand(command="telethonaccounts", description="Аккаунты и назначения Secretary Agent"),
         ])
         await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
     except Exception:
