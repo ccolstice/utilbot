@@ -468,6 +468,9 @@ def init_db():
         archive_message_id INTEGER,
         media_status TEXT NOT NULL DEFAULT 'text_only',
         copy_status TEXT NOT NULL DEFAULT 'pending',
+        search_text TEXT,
+        search_text_folded TEXT,
+        source_date TEXT,
         created_at REAL NOT NULL,
         updated_at REAL NOT NULL,
         PRIMARY KEY(source_peer_id, source_message_id)
@@ -615,6 +618,13 @@ def init_db():
     _ensure_column(conn, "vault_items", "context_text TEXT")
     _ensure_column(conn, "vault_items", "context_message_id INTEGER")
     _ensure_column(conn, "vault_items", "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
+    _ensure_column(conn, "agent_archive_refs", "search_text_folded TEXT")
+    _ensure_column(conn, "agent_archive_refs", "search_text TEXT")
+    _ensure_column(conn, "agent_archive_refs", "source_date TEXT")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agent_archive_search_group "
+        "ON agent_archive_refs(source_peer_id, copy_status, source_date DESC, source_message_id DESC)"
+    )
     _ensure_column(conn, "reminders", "repeat_minutes INTEGER DEFAULT NULL")
     _ensure_column(conn, "reminders", "status TEXT NOT NULL DEFAULT 'pending'")
     _ensure_column(conn, "reminders", "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP")

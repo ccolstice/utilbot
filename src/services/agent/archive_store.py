@@ -41,7 +41,8 @@ class AgentArchiveStore:
 
     @staticmethod
     def set_copy_status(source_peer_id: int, source_message_id: int, status: str,
-                        *, archive_message_id: int | None = None, media_status: str | None = None) -> None:
+                        *, archive_message_id: int | None = None, media_status: str | None = None,
+                        search_text: str | None = None, source_date: str | None = None) -> None:
         allowed = {"sending", "copied", "uncertain", "skipped"}
         if status not in allowed:
             raise ValueError("Invalid archive copy status.")
@@ -50,9 +51,15 @@ class AgentArchiveStore:
             conn.execute(
                 """UPDATE agent_archive_refs SET copy_status=?,
                    archive_message_id=COALESCE(?, archive_message_id),
+                   search_text=COALESCE(?, search_text),
+                   search_text_folded=COALESCE(?, search_text_folded),
+                   source_date=COALESCE(?, source_date),
                    media_status=COALESCE(?, media_status), updated_at=?
                    WHERE source_peer_id=? AND source_message_id=?""",
                 (status, int(archive_message_id) if archive_message_id else None,
+                 str(search_text)[:4000] if search_text is not None else None,
+                 str(search_text).casefold()[:4000] if search_text is not None else None,
+                 str(source_date)[:64] if source_date is not None else None,
                  (media_status or None), time.time(), int(source_peer_id), int(source_message_id)),
             )
             conn.commit()
@@ -82,6 +89,66 @@ class AgentArchiveStore:
                 (int(archive_chat_id), int(archive_message_id)),
             ).fetchone()
             return (int(row["source_peer_id"]), int(row["source_message_id"])) if row else None
+        finally:
+            conn.close()
+
+    @staticmethod
+    def search_index(owner_user_id: int, query: str, limit: int = 20, offset: int = 0) -> list[dict]:
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                """SELECT r.source_peer_id, r.source_message_id, r.archive_chat_id,
+                          r.archive_message_id, r.source_date, r.search_text, s.title
+                   FROM agent_archive_refs r
+                   JOIN agent_selected_chats s ON s.chat_id=r.source_peer_id AND s.owner_user_id=?
+                   WHERE r.copy_status='copied' AND r.search_text_folded IS NOT NULL
+                     AND instr(r.search_text_folded, ?) > 0
+                   ORDER BY r.source_date DESC, r.source_message_id DESC LIMIT ? OFFSET ?""",
+                (int(owner_user_id), str(query).casefold()[:200], max(1, min(int(limit), 21)),
+                 max(0, min(int(offset), 10000))),
+            ).fetchall()
+            return [{key: row[key] for key in row.keys()} for row in rows]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def unindexed_copy_count(owner_user_id: int) -> int:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                """SELECT COUNT(*) AS count FROM agent_archive_refs r
+                   JOIN agent_selected_chats s ON s.chat_id=r.source_peer_id AND s.owner_user_id=?
+                   WHERE r.copy_status='copied' AND r.search_text_folded IS NULL""",
+                (int(owner_user_id),),
+            ).fetchone()
+            return int(row["count"] or 0) if row else 0
+        finally:
+            conn.close()
+
+    @staticmethod
+    def unresolved_copy_count(peer_id: int | None = None) -> int:
+        conn = get_connection()
+        try:
+            query = "SELECT COUNT(*) AS count FROM agent_archive_refs WHERE copy_status IN ('sending','pending','uncertain')"
+            params: tuple = ()
+            if peer_id is not None:
+                query += " AND source_peer_id=?"
+                params = (int(peer_id),)
+            row = conn.execute(query, params).fetchone()
+            return int(row["count"] or 0) if row else 0
+        finally:
+            conn.close()
+
+    @staticmethod
+    def unresolved_copies(peer_id: int | None = None) -> list[dict]:
+        conn = get_connection()
+        try:
+            query = "SELECT source_peer_id, source_message_id, archive_chat_id FROM agent_archive_refs WHERE copy_status IN ('sending','pending','uncertain')"
+            params: tuple = ()
+            if peer_id is not None:
+                query += " AND source_peer_id=?"
+                params = (int(peer_id),)
+            return [{key: row[key] for key in row.keys()} for row in conn.execute(query, params).fetchall()]
         finally:
             conn.close()
 

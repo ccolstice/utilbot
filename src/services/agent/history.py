@@ -25,22 +25,32 @@ async def read_history_page(client: Any, entity: Any, group_id: int, *, days: in
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     messages: list[dict[str, Any]] = []
     seen: set[tuple[int, int]] = set()
-    overflow_cursor: int | None = None
     scanned = 0
     last_scanned_id: int | None = None
     page_filled = False
+    time_boundary_reached = False
+    byte_overflow = False
+    hit_scan_limit = False
+    scan_limit = min(limit * 3, 300)
     async for message in client.iter_messages(
-        entity, limit=min(limit * 3, 300), max_id=before_message_id or 0,
+        entity, limit=scan_limit + 1, max_id=before_message_id or 0,
     ):
+        if scanned >= scan_limit:
+            hit_scan_limit = True
+            break
         scanned += 1
         last_scanned_id = int(message.id)
         date = message.date
         if date and date.tzinfo is None:
             date = date.replace(tzinfo=timezone.utc)
         if date and date < cutoff:
+            time_boundary_reached = True
             break
         if bool(getattr(message, "out", False)):
             continue
+        if len(messages) >= limit:
+            page_filled = True
+            break
         message_id = int(message.id)
         key = (int(group_id), message_id)
         if key in seen:
@@ -59,23 +69,23 @@ async def read_history_page(client: Any, entity: Any, group_id: int, *, days: in
         encoded = json.dumps({"chat_id": group_id, "days": days, "messages": probe},
                              ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         if len(encoded) > 38 * 1024 and messages:
-            # This message is the next older one. The exclusive cursor leaves it
-            # for the following page without repeating the already returned IDs.
-            overflow_cursor = message_id + 1
+            # Cursor at the oldest included message. Telegram's max_id is
+            # exclusive, so the older overflow item is included next time.
+            byte_overflow = True
             break
         if len(encoded) > 38 * 1024:
             item["text"] = item["text"][:100]
         messages.append(item)
-        if len(messages) >= limit:
-            page_filled = True
-            break
     messages.reverse()
     oldest_date = datetime.fromisoformat(messages[0]["date"]) if messages and messages[0].get("date") else None
-    scan_limit = min(limit * 3, 300)
-    has_more = bool(overflow_cursor is not None or page_filled or scanned >= scan_limit)
-    next_cursor = overflow_cursor
-    if next_cursor is None and has_more:
-        next_cursor = int(messages[0]["message_id"]) if page_filled and messages else last_scanned_id
+    has_more = bool(not time_boundary_reached and (page_filled or hit_scan_limit or byte_overflow))
+    next_cursor = None
+    if has_more:
+        next_cursor = int(messages[0]["message_id"]) if messages and (page_filled or byte_overflow) else last_scanned_id
+        if before_message_id and next_cursor is not None and next_cursor >= before_message_id:
+            # Never return a cursor that can cause an identical page loop.
+            has_more = False
+            next_cursor = None
     return {
         "chat_id": int(group_id), "days": days, "messages": messages,
         "has_more": has_more,

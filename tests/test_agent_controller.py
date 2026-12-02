@@ -38,8 +38,8 @@ class FakeTelethon:
     async def selected_groups(self):
         return [{"chat_id": -1001, "title": "Выбранная группа"}]
 
-    async def search_archived_group_messages(self, query, limit):
-        self.archive_search = (query, limit)
+    async def search_archived_group_messages(self, query, limit, offset=0):
+        self.archive_search = (query, limit, offset)
         return {"messages": [{"message_id": 7, "text": "архивный фрагмент"}]}
 
     async def read_selected_messages(self, chat_id, limit, *, days, before_message_id):
@@ -99,11 +99,11 @@ class AgentControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(item.get("type") == "function_call_output" for item in client.final_input))
 
     async def test_archive_search_tool_is_available_and_returns_indexed_archive_results(self):
-        client = OneToolThenFinalClient("search_archived_group_messages", {"query": "LocalSend", "limit": 10})
+        client = OneToolThenFinalClient("search_archived_group_messages", {"query": "LocalSend", "limit": 10, "offset": 0})
         telethon = FakeTelethon()
         answer = await answer_selected_group_question(client, telethon, 12345, "Найди LocalSend в архиве")
         self.assertEqual(answer, "Готово.")
-        self.assertEqual(telethon.archive_search, ("LocalSend", 10))
+        self.assertEqual(telethon.archive_search, ("LocalSend", 10, 0))
         self.assertTrue(any(item.get("type") == "function_call_output" and "архивный фрагмент" in item["output"]
                             for item in client.final_input))
 

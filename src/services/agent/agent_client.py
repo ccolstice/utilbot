@@ -49,7 +49,8 @@ class AgentClient:
             raise ValueError("Invalid agent request ID.")
         reserved = await asyncio.to_thread(AgentRequestBudget.reserve, user_id, request_kind)
         if not reserved:
-            raise AgentBudgetExceeded(request_kind)
+            retry_at = await asyncio.to_thread(AgentRequestBudget.next_available_at, user_id, request_kind)
+            raise AgentBudgetExceeded(request_kind, retry_at=retry_at)
         payload = {
             "user_id": user_id,
             "request_id": request_id,

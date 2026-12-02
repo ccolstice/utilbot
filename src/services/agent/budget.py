@@ -13,9 +13,10 @@ AGENT_TASK_LOCK = asyncio.Lock()
 class AgentBudgetExceeded(RuntimeError):
     """The local safety budget is exhausted; this is not an OpenAI quota report."""
 
-    def __init__(self, request_kind: str):
+    def __init__(self, request_kind: str, retry_at: float | None = None):
         label = "автоматических" if request_kind == "automatic" else "ручных"
         super().__init__(f"Внутренний лимит {label} запросов SIWC исчерпан. Повтори позже.")
+        self.retry_at = float(retry_at) if retry_at is not None else None
 
 
 class AgentRequestBudget:
@@ -51,5 +52,34 @@ class AgentRequestBudget:
             )
             conn.commit()
             return cursor.rowcount == 1
+        finally:
+            conn.close()
+
+    @classmethod
+    def next_available_at(cls, owner_user_id: int, request_kind: str, *, now: float | None = None) -> float:
+        """Return the earliest reset that can satisfy every currently exhausted cap."""
+        now = float(now if now is not None else time.time())
+        day_start = int(now // 86400) * 86400
+        conn = get_connection()
+        try:
+            total_today = int(conn.execute(
+                "SELECT COUNT(*) AS n FROM agent_ai_requests WHERE owner_user_id=? AND created_at>=?",
+                (int(owner_user_id), day_start),
+            ).fetchone()["n"])
+            category_today = int(conn.execute(
+                "SELECT COUNT(*) AS n FROM agent_ai_requests WHERE owner_user_id=? AND request_kind=? AND created_at>=?",
+                (int(owner_user_id), request_kind, day_start),
+            ).fetchone()["n"])
+            recent = conn.execute(
+                "SELECT created_at FROM agent_ai_requests WHERE owner_user_id=? AND created_at>=? ORDER BY created_at ASC",
+                (int(owner_user_id), now - 3600),
+            ).fetchall()
+            resets = []
+            daily_kind_limit = cls.DAILY_AUTOMATIC if request_kind == "automatic" else cls.DAILY_MANUAL
+            if total_today >= cls.DAILY_TOTAL or category_today >= daily_kind_limit:
+                resets.append(day_start + 86400)
+            if len(recent) >= cls.HOURLY_TOTAL and recent:
+                resets.append(float(recent[0]["created_at"]) + 3600)
+            return max(resets) if resets else now + 60
         finally:
             conn.close()

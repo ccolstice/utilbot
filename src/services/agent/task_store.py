@@ -218,6 +218,18 @@ class AgentTaskStore:
         )
         return cursor.rowcount == 1
 
+    @staticmethod
+    def defer_until(conn, task_id: str, lease_token: str, retry_at: float) -> bool:
+        """Return a budget-blocked task to the durable queue without spending retry attempts."""
+        now = time.time()
+        cursor = conn.execute(
+            """UPDATE agent_tasks SET status='queued', next_attempt_at=?, lease_until=NULL,
+               lease_token=NULL, last_error='budget_exhausted', updated_at=?
+               WHERE id=? AND status='processing' AND lease_token=?""",
+            (max(now + 60, float(retry_at)), now, str(task_id), str(lease_token)),
+        )
+        return cursor.rowcount == 1
+
     @classmethod
     def retry_or_fail(cls, conn, task_id: str, lease_token: str, attempts: int, error_name: str,
                       *, retry_allowed: bool) -> bool:

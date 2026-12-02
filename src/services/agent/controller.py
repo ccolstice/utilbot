@@ -92,14 +92,15 @@ TOOLS = [
     {
         "type": "function",
         "name": "search_archived_group_messages",
-        "description": "Search text in the owner's private Telegram archive and return matching archived source messages from selected groups, with original message IDs and links.",
+        "description": "Search text in the owner's private Telegram archive and return matching archived source messages from selected groups, with original message IDs and links. If has_more is true, request the next page with offset increased by limit. Results are bounded; report incomplete coverage if complete is false.",
         "parameters": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "A distinctive word or short phrase."},
                 "limit": {"type": "integer", "description": "Maximum results, from 1 to 20."},
+                "offset": {"type": "integer", "description": "Result page offset, from 0 to 10000."},
             },
-            "required": ["query", "limit"],
+            "required": ["query", "limit", "offset"],
             "additionalProperties": False,
         },
         "strict": True,
@@ -226,7 +227,9 @@ async def _answer_selected_group_question_locked(
         )
 
     async def search_archive(arguments: dict) -> dict:
-        return await telethon.search_archived_group_messages(arguments["query"], arguments["limit"])
+        return await telethon.search_archived_group_messages(
+            arguments["query"], arguments["limit"], arguments["offset"],
+        )
 
     async def message_context(arguments: dict) -> dict:
         return await telethon.get_selected_message_context(arguments["chat_id"], arguments["message_id"])
@@ -317,11 +320,13 @@ async def _answer_selected_group_question_locked(
                 if any(isinstance(args[key], bool) or not isinstance(args[key], int) for key in ("chat_id", "message_id")) or args["message_id"] <= 0:
                     raise RuntimeError("SIWC supplied an invalid Telegram message reference.")
             elif call.get("name") == "search_archived_group_messages":
-                args = _arguments(call, "search_archived_group_messages", {"query", "limit"})
+                args = _arguments(call, "search_archived_group_messages", {"query", "limit", "offset"})
                 if not isinstance(args["query"], str) or not 2 <= len(args["query"].strip()) <= 200:
                     raise RuntimeError("SIWC supplied an invalid archive search query.")
                 if isinstance(args["limit"], bool) or not isinstance(args["limit"], int) or not 1 <= args["limit"] <= 20:
                     raise RuntimeError("SIWC supplied an invalid archive search limit.")
+                if isinstance(args["offset"], bool) or not isinstance(args["offset"], int) or not 0 <= args["offset"] <= 10000:
+                    raise RuntimeError("SIWC supplied an invalid archive search offset.")
             elif call.get("name") == "propose_group_reply":
                 args = _arguments(call, "propose_group_reply", {"chat_id", "message_id", "text"})
                 if any(isinstance(args[key], bool) or not isinstance(args[key], int) for key in ("chat_id", "message_id")):

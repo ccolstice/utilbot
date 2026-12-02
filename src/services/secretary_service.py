@@ -786,6 +786,20 @@ class SecretaryService:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
+                    if isinstance(exc, AgentBudgetExceeded):
+                        retry_at = float(exc.retry_at or (time.time() + 3600))
+                        deferred = await self._db(lambda conn: AgentTaskStore.defer_until(
+                            conn, task_id, lease_token, retry_at,
+                        ))
+                        if deferred:
+                            with suppress(Exception):
+                                await self._api("editMessageText", {
+                                    "chat_id": int(task["result_chat_id"]),
+                                    "message_id": int(task["result_message_id"]),
+                                    "text": "Лимит SIWC временно исчерпан. Задача осталась в очереди и продолжится, когда появится свободный лимит.",
+                                    "reply_markup": {"inline_keyboard": [[{"text": "Отменить", "callback_data": f"agent:cancel:{task_id}"}]]},
+                                })
+                        continue
                     retry_allowed = isinstance(exc, (aiohttp.ClientError, asyncio.TimeoutError)) or bool(
                         getattr(exc, "retryable", False)
                     )

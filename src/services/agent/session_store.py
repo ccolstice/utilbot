@@ -315,6 +315,18 @@ class AgentSessionStore:
             conn.close()
 
     @staticmethod
+    def selected_chat_title(owner_user_id: int, peer_id: int) -> str | None:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT title FROM agent_selected_chats WHERE owner_user_id=? AND chat_id=?",
+                (int(owner_user_id), int(peer_id)),
+            ).fetchone()
+            return str(row["title"]) if row else None
+        finally:
+            conn.close()
+
+    @staticmethod
     def toggle_selected_chat(owner_user_id: int, chat_id: int, title: str) -> bool:
         conn = get_connection()
         try:
