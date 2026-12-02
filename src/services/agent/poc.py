@@ -4,6 +4,7 @@ import json
 import uuid
 
 from src.services.agent.agent_client import AgentClient
+from src.services.agent.budget import AGENT_TASK_LOCK
 
 
 TOOLS = [{
@@ -20,7 +21,7 @@ TOOLS = [{
 }]
 
 
-async def run_agent_function_poc(client: AgentClient, user_id: int) -> str:
+async def _run_agent_function_poc_locked(client: AgentClient, user_id: int) -> str:
     request_id = uuid.uuid4().hex
     expected = f"secretary-agent-poc-{uuid.uuid4().hex[:10]}"
     input_items = [
@@ -77,3 +78,8 @@ async def run_agent_function_poc(client: AgentClient, user_id: int) -> str:
         })
 
     raise RuntimeError("SIWC function-calling PoC exceeded three model turns.")
+
+
+async def run_agent_function_poc(client: AgentClient, user_id: int) -> str:
+    async with AGENT_TASK_LOCK:
+        return await _run_agent_function_poc_locked(client, user_id)

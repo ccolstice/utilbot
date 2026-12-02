@@ -4020,6 +4020,18 @@ async def _secretary_agent_archive_clear() -> bool:
     return cleared
 
 
+async def _secretary_agent_delete_group_data(peer_id: int) -> dict[str, int]:
+    return await telethon_readonly_poc.delete_group_agent_data(int(peer_id))
+
+
+async def _secretary_agent_clear_all_data() -> dict[str, int | bool]:
+    return await telethon_readonly_poc.clear_all_agent_data()
+
+
+async def _secretary_agent_revoke_session() -> dict[str, bool]:
+    return await telethon_readonly_poc.revoke_telegram_session()
+
+
 async def _secretary_agent_backfill(peer_id: int, days: int, limit: int, task_id: str) -> dict[str, int]:
     return await telethon_readonly_poc.backfill_selected_group(peer_id, days=days, limit=limit, task_id=task_id)
 
@@ -4058,6 +4070,9 @@ async def main():
             agent_archive_groups_handler=_secretary_agent_archive_groups,
             agent_archive_config_handler=_secretary_agent_archive_config,
             agent_archive_clear_handler=_secretary_agent_archive_clear,
+            agent_delete_group_data_handler=_secretary_agent_delete_group_data,
+            agent_clear_all_data_handler=_secretary_agent_clear_all_data,
+            agent_revoke_session_handler=_secretary_agent_revoke_session,
             agent_archive_configure_handler=_secretary_agent_archive_configure,
             agent_archive_modes_handler=_secretary_agent_archive_modes,
             agent_archive_mode_set_handler=_secretary_agent_set_archive_mode,

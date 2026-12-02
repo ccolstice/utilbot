@@ -22,6 +22,7 @@ from src.db.database import DATABASE_BACKEND, get_connection
 from src.services.chatgpt_ai_service import ChatGptAiService
 from src.services.agent.task_store import AgentTaskStore
 from src.services.agent.session_store import AgentSessionStore, decode_session_key
+from src.services.agent.budget import AgentBudgetExceeded
 
 logger = logging.getLogger(__name__)
 _DB_LOCK = threading.Lock()
@@ -168,6 +169,8 @@ class SecretaryService:
                  agent_monitor_toggle_handler=None, agent_archive_groups_handler=None,
                  agent_group_action_modes_handler=None, agent_group_action_toggle_handler=None,
                  agent_archive_config_handler=None, agent_archive_clear_handler=None,
+                 agent_delete_group_data_handler=None, agent_clear_all_data_handler=None,
+                 agent_revoke_session_handler=None,
                  agent_archive_configure_handler=None, agent_archive_modes_handler=None,
                  agent_archive_mode_set_handler=None, agent_backfill_handler=None,
                  agent_memory_write_handler=None, agent_confirm_action_handler=None,
@@ -200,6 +203,9 @@ class SecretaryService:
         self.agent_archive_groups_handler = agent_archive_groups_handler
         self.agent_archive_config_handler = agent_archive_config_handler
         self.agent_archive_clear_handler = agent_archive_clear_handler
+        self.agent_delete_group_data_handler = agent_delete_group_data_handler
+        self.agent_clear_all_data_handler = agent_clear_all_data_handler
+        self.agent_revoke_session_handler = agent_revoke_session_handler
         self.agent_archive_configure_handler = agent_archive_configure_handler
         self.agent_archive_modes_handler = agent_archive_modes_handler
         self.agent_archive_mode_set_handler = agent_archive_mode_set_handler
@@ -704,6 +710,7 @@ class SecretaryService:
                   "callback_data": "agent:digest_toggle"}],
                 [{"text": "📚 Архив", "callback_data": "agent:archive"}],
                 [{"text": "🧠 Память и действия", "callback_data": "agent:memory"}],
+                [{"text": "🧹 Данные и Telegram-сессия", "callback_data": "agent:data"}],
                 [{"text": "🏠 Меню", "callback_data": "hist:menu"}],
             ]
         stop_label = "▶️ Возобновить агента" if self.agent_emergency_stopped else "🛑 Аварийно остановить агента"
@@ -779,6 +786,20 @@ class SecretaryService:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
+                    if isinstance(exc, AgentBudgetExceeded):
+                        retry_at = float(exc.retry_at or (time.time() + 3600))
+                        deferred = await self._db(lambda conn: AgentTaskStore.defer_until(
+                            conn, task_id, lease_token, retry_at,
+                        ))
+                        if deferred:
+                            with suppress(Exception):
+                                await self._api("editMessageText", {
+                                    "chat_id": int(task["result_chat_id"]),
+                                    "message_id": int(task["result_message_id"]),
+                                    "text": "Лимит SIWC временно исчерпан. Задача осталась в очереди и продолжится, когда появится свободный лимит.",
+                                    "reply_markup": {"inline_keyboard": [[{"text": "Отменить", "callback_data": f"agent:cancel:{task_id}"}]]},
+                                })
+                        continue
                     retry_allowed = isinstance(exc, (aiohttp.ClientError, asyncio.TimeoutError)) or bool(
                         getattr(exc, "retryable", False)
                     )
@@ -790,7 +811,7 @@ class SecretaryService:
                         retrying = retry_allowed and int(task["attempts"]) < AgentTaskStore.MAX_ATTEMPTS
                         if retrying:
                             status = "Временная ошибка. Повторю задачу автоматически."
-                        elif type(exc).__name__ in {"AgentSessionOwnerMismatch", "AgentSessionStorageNotConfigured", "AgentSessionDecryptionError"}:
+                        elif isinstance(exc, AgentBudgetExceeded) or type(exc).__name__ in {"AgentSessionOwnerMismatch", "AgentSessionStorageNotConfigured", "AgentSessionDecryptionError"}:
                             status = str(exc)[:700]
                         else:
                             status = f"Не удалось выполнить задачу ({type(exc).__name__})."
@@ -1539,6 +1560,81 @@ class SecretaryService:
                 await self._render_control_panel(chat_id,
                     "Добавить долговременную заметку:\n/agentremember <group|user|topic|general> <ключ> | <текст>\n\nНастроить важные тебе темы:\n/agentinterests <список тем>\n\nПример:\n/agentremember general default | Проект развёрнут в одном сервисе UtilBot.\n/agentinterests SIWC, Telegram, UtilBot\n\nРучные ответы и реакции требуют подтверждения владельца. Автоматические ответы и реакции включаются отдельно в настройках выбранной группы; обновление памяти хранится в приватном архиве.",
                     [[{"text": "⬅️ Агент", "callback_data": "agent:menu"}]], message_id)
+            elif action == "data":
+                groups = await self.agent_groups_handler() if self.agent_groups_handler else []
+                rows = [[{"text": f"🧹 {title[:42]}", "callback_data": f"agent:data_group_confirm:{int(peer_id)}"}]
+                        for peer_id, title, selected, _monitoring in groups[:30] if selected]
+                rows.extend([
+                    [{"text": "🗑 Очистить все данные агента", "callback_data": "agent:data_all_confirm"}],
+                    [{"text": "🔐 Отозвать Telegram-сессию", "callback_data": "agent:data_session_confirm"}],
+                    [{"text": "⬅️ Агент", "callback_data": "agent:menu"}],
+                ])
+                await self._render_control_panel(chat_id,
+                    "Очистка группы удалит зарегистрированные копии в приватном архиве, автопамять с ключом этой группы, сводки и метаданные агента; исходная группа и её сообщения не затрагиваются. Полная очистка удалит все данные агента и завершит его Telegram-сессию. Отзыв сессии остановит мониторинг, но сохранит архив и заметки.",
+                    rows, message_id)
+            elif action == "data_group_confirm" and len(parts) == 3:
+                peer_id = int(parts[2])
+                await self._render_control_panel(chat_id,
+                    f"Удалить зарегистрированные архивные копии и автопамять агента для группы {peer_id}? Это не удалит сообщения из самой группы.",
+                    [[{"text": "🗑 Удалить данные группы", "callback_data": f"agent:data_group_run:{peer_id}"}],
+                     [{"text": "Отмена", "callback_data": "agent:data"}]], message_id)
+            elif action == "data_group_run" and len(parts) == 3:
+                try:
+                    result = await self.agent_delete_group_data_handler(int(parts[2])) if self.agent_delete_group_data_handler else {}
+                    await self._render_control_panel(chat_id,
+                        f"Данные агента для группы очищены. Удалено архивных сообщений: {int(result.get('deleted_archive_messages', 0))}. Настройки выбора группы сохранены, фоновые режимы выключены.",
+                        [[{"text": "🧹 Данные", "callback_data": "agent:data"},
+                          {"text": "🤖 Агент", "callback_data": "agent:menu"}]], message_id)
+                except Exception as exc:
+                    logger.warning("Secretary Agent group data clear failed (%s)", type(exc).__name__)
+                    await self._render_control_panel(chat_id,
+                        "Не удалось полностью очистить данные. Фоновые режимы группы выключены; проверь Telegram-сессию и повтори очистку.",
+                        [[{"text": "↻ Повторить", "callback_data": f"agent:data_group_run:{int(parts[2])}"},
+                          {"text": "⬅️ Данные", "callback_data": "agent:data"}]], message_id)
+            elif action == "data_all_confirm":
+                await self._render_control_panel(chat_id,
+                    "Подтверди полную очистку: будут удалены известные архивные копии и медиа в приватной группе, память, сводки, задачи, настройки и зашифрованная Telethon-сессия. Агент отзовёт эту Telegram-сессию, если Telegram подтвердит выход. Исходные сообщения в группах останутся. Очистку нельзя отменить.",
+                    [[{"text": "🗑 Да, очистить всё", "callback_data": "agent:data_all_run"}],
+                     [{"text": "Отмена", "callback_data": "agent:data"}]], message_id)
+            elif action == "data_all_run":
+                try:
+                    result = await self.agent_clear_all_data_handler() if self.agent_clear_all_data_handler else {}
+                    self.agent_emergency_stopped = True
+                    revoked = bool(result.get("session_revoked"))
+                    status = "Полная очистка завершена; Telegram подтвердил отзыв Telethon-сессии." if revoked else "Данные агента очищены, локальная сессия удалена. Telegram не подтвердил отзыв; при необходимости заверши её в Telegram → Настройки → Устройства."
+                    await self._render_control_panel(chat_id,
+                        f"{status}\nУдалено архивных сообщений: {int(result.get('deleted_archive_messages', 0))}. Аварийная остановка включена.",
+                        [[{"text": "🤖 Агент", "callback_data": "agent:menu"}]], message_id)
+                except Exception as exc:
+                    logger.warning("Secretary Agent full data clear failed (%s)", type(exc).__name__)
+                    await self._render_control_panel(chat_id,
+                        "Очистка не завершилась. Режимы агента остановлены; часть уже удалённых архивных копий может потребовать повторной очистки.",
+                        [[{"text": "↻ Повторить", "callback_data": "agent:data_all_confirm"},
+                          {"text": "⬅️ Данные", "callback_data": "agent:data"}]], message_id)
+            elif action == "data_session_confirm":
+                await self._render_control_panel(chat_id,
+                    "Отозвать Telegram-сессию UtilBot? Мониторинг и автоматические режимы остановятся, зашифрованная сессия будет удалена. Архив и память останутся.",
+                    [[{"text": "🔐 Отозвать сессию", "callback_data": "agent:data_session_run"}],
+                     [{"text": "Отмена", "callback_data": "agent:data"}]], message_id)
+            elif action == "data_session_run":
+                try:
+                    result = await self.agent_revoke_session_handler() if self.agent_revoke_session_handler else {}
+                    self.agent_emergency_stopped = True
+                    if result.get("session_revoked"):
+                        status = "Telegram подтвердил отзыв сессии."
+                    elif result.get("session_was_authorized"):
+                        status = "Telegram не подтвердил отзыв. Зашифрованная копия удалена; проверь Настройки → Устройства в Telegram."
+                    else:
+                        status = "Сессия уже не была авторизована в Telegram."
+                    await self._render_control_panel(chat_id,
+                        f"{status} Мониторинг выключен. Архив и память сохранены.",
+                        [[{"text": "🤖 Агент", "callback_data": "agent:menu"}]], message_id)
+                except Exception as exc:
+                    logger.warning("Secretary Agent session revoke failed (%s)", type(exc).__name__)
+                    await self._render_control_panel(chat_id,
+                        "Не удалось отозвать Telegram-сессию; данные и сохранённый ключ оставлены для безопасного повтора.",
+                        [[{"text": "↻ Повторить", "callback_data": "agent:data_session_confirm"},
+                          {"text": "⬅️ Данные", "callback_data": "agent:data"}]], message_id)
             elif action == "archive_set" and len(parts) == 3 and self.agent_archive_configure_handler:
                 try:
                     config = await self.agent_archive_configure_handler(int(parts[2]))

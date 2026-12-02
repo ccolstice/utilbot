@@ -397,6 +397,13 @@ def init_db():
         updated_at REAL NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS agent_ai_requests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        owner_user_id INTEGER NOT NULL,
+        request_kind TEXT NOT NULL,
+        created_at REAL NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS agent_groups (
         owner_user_id INTEGER NOT NULL,
         peer_id INTEGER NOT NULL,
@@ -461,6 +468,9 @@ def init_db():
         archive_message_id INTEGER,
         media_status TEXT NOT NULL DEFAULT 'text_only',
         copy_status TEXT NOT NULL DEFAULT 'pending',
+        search_text TEXT,
+        search_text_folded TEXT,
+        source_date TEXT,
         created_at REAL NOT NULL,
         updated_at REAL NOT NULL,
         PRIMARY KEY(source_peer_id, source_message_id)
@@ -526,6 +536,10 @@ def init_db():
         ON agent_groups(owner_user_id, monitor_enabled);
     CREATE INDEX IF NOT EXISTS idx_agent_archive_recent
         ON agent_archive_refs(source_peer_id, source_message_id DESC);
+    CREATE INDEX IF NOT EXISTS idx_agent_archive_remote
+        ON agent_archive_refs(archive_chat_id, archive_message_id);
+    CREATE INDEX IF NOT EXISTS idx_agent_ai_requests_owner_time
+        ON agent_ai_requests(owner_user_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_agent_inbox_recent
         ON agent_inbox(status, received_at);
     """)
@@ -604,6 +618,13 @@ def init_db():
     _ensure_column(conn, "vault_items", "context_text TEXT")
     _ensure_column(conn, "vault_items", "context_message_id INTEGER")
     _ensure_column(conn, "vault_items", "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
+    _ensure_column(conn, "agent_archive_refs", "search_text_folded TEXT")
+    _ensure_column(conn, "agent_archive_refs", "search_text TEXT")
+    _ensure_column(conn, "agent_archive_refs", "source_date TEXT")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agent_archive_search_group "
+        "ON agent_archive_refs(source_peer_id, copy_status, source_date DESC, source_message_id DESC)"
+    )
     _ensure_column(conn, "reminders", "repeat_minutes INTEGER DEFAULT NULL")
     _ensure_column(conn, "reminders", "status TEXT NOT NULL DEFAULT 'pending'")
     _ensure_column(conn, "reminders", "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP")

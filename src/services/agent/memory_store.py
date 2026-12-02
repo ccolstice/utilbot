@@ -12,6 +12,45 @@ MEMORY_SCOPES = {"group", "user", "topic", "general"}
 
 class AgentMemoryStore:
     @staticmethod
+    def archive_message_ids(peer_id: int | None = None) -> dict[int, list[int]]:
+        conn = get_connection()
+        try:
+            if peer_id is None:
+                rows = conn.execute(
+                    "SELECT archive_chat_id, archive_message_id FROM agent_memory_refs",
+                ).fetchall()
+            else:
+                peer = str(int(peer_id))
+                rows = conn.execute(
+                    "SELECT archive_chat_id, archive_message_id FROM agent_memory_refs "
+                    "WHERE (scope_type='group' AND scope_key=?) OR (scope_type='topic' AND scope_key LIKE ?)",
+                    (peer, f"{peer}:%"),
+                ).fetchall()
+            result: dict[int, list[int]] = {}
+            for row in rows:
+                result.setdefault(int(row["archive_chat_id"]), []).append(int(row["archive_message_id"]))
+            return result
+        finally:
+            conn.close()
+
+    @staticmethod
+    def delete_refs(peer_id: int | None = None) -> None:
+        conn = get_connection()
+        try:
+            if peer_id is None:
+                conn.execute("DELETE FROM agent_memory_refs")
+            else:
+                peer = str(int(peer_id))
+                conn.execute(
+                    "DELETE FROM agent_memory_refs WHERE (scope_type='group' AND scope_key=?) "
+                    "OR (scope_type='topic' AND scope_key LIKE ?)",
+                    (peer, f"{peer}:%"),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
     def list_refs(scope_type: str | None = None, scope_key: str | None = None, limit: int = 100) -> list[dict]:
         if scope_type is not None and scope_type not in MEMORY_SCOPES:
             raise ValueError("Invalid memory scope.")

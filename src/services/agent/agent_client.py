@@ -6,6 +6,8 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
+from src.services.agent.budget import AgentBudgetExceeded, AgentRequestBudget
+
 _GLOBAL_AGENT_REQUEST_LOCK = asyncio.Lock()
 
 
@@ -29,20 +31,26 @@ class AgentClient:
         if not self.token or parsed.username or parsed.password or not parsed.hostname or (parsed.scheme != "https" and not local_http):
             raise ValueError("Agent endpoint must use HTTPS (or loopback HTTP for local testing) and have a token.")
 
-    async def respond(self, *, user_id: int, request_id: str, input_items: list[dict], tools: list[dict], reasoning_effort: str = "low") -> dict:
+    async def respond(self, *, user_id: int, request_id: str, input_items: list[dict], tools: list[dict],
+                      reasoning_effort: str = "low", request_kind: str = "manual") -> dict:
         # The SIWC account is shared by the existing personal bots. Serialize
         # every request so automatic monitoring cannot flood a manual task.
         async with _GLOBAL_AGENT_REQUEST_LOCK:
             return await self._respond_locked(
                 user_id=user_id, request_id=request_id, input_items=input_items,
-                tools=tools, reasoning_effort=reasoning_effort,
+                tools=tools, reasoning_effort=reasoning_effort, request_kind=request_kind,
             )
 
-    async def _respond_locked(self, *, user_id: int, request_id: str, input_items: list[dict], tools: list[dict], reasoning_effort: str = "low") -> dict:
+    async def _respond_locked(self, *, user_id: int, request_id: str, input_items: list[dict], tools: list[dict],
+                              reasoning_effort: str = "low", request_kind: str = "manual") -> dict:
         if not isinstance(user_id, int) or user_id <= 0:
             raise ValueError("A valid Telegram owner ID is required.")
         if not request_id or len(request_id) > 128:
             raise ValueError("Invalid agent request ID.")
+        reserved = await asyncio.to_thread(AgentRequestBudget.reserve, user_id, request_kind)
+        if not reserved:
+            retry_at = await asyncio.to_thread(AgentRequestBudget.next_available_at, user_id, request_kind)
+            raise AgentBudgetExceeded(request_kind, retry_at=retry_at)
         payload = {
             "user_id": user_id,
             "request_id": request_id,
