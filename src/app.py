@@ -75,8 +75,11 @@ from src.services.media_service import MediaService
 from src.services.chatgpt_ocr_service import ChatGptOcrService
 from src.services.chatgpt_ai_service import ChatGptAiService
 from src.services.agent.agent_client import AgentClient
+from src.services.agent.controller import answer_selected_group_question
+from src.services.agent.archive_store import AgentArchiveStore
 from src.services.agent.poc import run_agent_function_poc
-from src.services.telethon_readonly_poc import TelethonReadonlyPoc
+from src.services.agent.session_store import AgentSessionDecryptionError, AgentSessionStore
+from src.services.telethon_readonly_poc import AgentSessionOwnerMismatch, AgentSessionStorageNotConfigured, TelethonReadonlyPoc
 from src.services.groq_transcription_service import GroqTranscriptionService
 from src.services.secretary_service import SecretaryService
 from src.services.link_service import LinkService
@@ -89,7 +92,6 @@ from src.utils.filters import WhitelistFilter, effective_allowed_user_ids, is_al
 settings = get_settings()
 BOT_TOKEN = settings.bot_token
 STARTED_AT = time.time()
-telethon_readonly_poc = TelethonReadonlyPoc(settings)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -105,6 +107,7 @@ if settings.enable_file_log:
     logging.getLogger().addHandler(file_handler)
 
 bot = Bot(token=BOT_TOKEN)
+telethon_readonly_poc = TelethonReadonlyPoc(settings)
 dp = Dispatcher()
 dp.message.filter(WhitelistFilter(settings))
 dp.callback_query.filter(WhitelistFilter(settings))
@@ -2008,6 +2011,10 @@ def _is_telethon_poc_owner(event: Message | CallbackQuery) -> bool:
 
 async def _show_telethon_groups(target: Message | CallbackQuery) -> None:
     groups = await telethon_readonly_poc.list_groups()
+    selected_ids = await asyncio.to_thread(
+        AgentSessionStore.selected_chat_ids,
+        settings.secretary_owner_user_id,
+    )
     if not groups:
         text = "Авторизация есть, но групповые чаты не найдены."
         if isinstance(target, CallbackQuery) and target.message:
@@ -2017,11 +2024,17 @@ async def _show_telethon_groups(target: Message | CallbackQuery) -> None:
         return
 
     rows = [
-        [InlineKeyboardButton(text=title[:48], callback_data=f"telethonpoc:group:{chat_id}")]
+        [InlineKeyboardButton(
+            text=f"{'✅ ' if chat_id in selected_ids else ''}{title[:44]}",
+            callback_data=f"telethonpoc:group:{chat_id}",
+        )]
         for chat_id, title in groups
     ]
     keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
-    text = f"Выбери группу для read-only PoC (показаны группы из последних диалогов): {len(groups)}"
+    text = (
+        f"Группы из последних диалогов: {len(groups)}. Выбери группу, чтобы посмотреть сообщения "
+        "или добавить её в список агента. Сохранение группы пока не включает мониторинг."
+    )
     if isinstance(target, CallbackQuery) and target.message:
         await target.message.edit_text(text, reply_markup=keyboard)
     else:
@@ -2033,7 +2046,7 @@ async def telethon_readonly_poc_handler(message: Message):
     if not _is_telethon_poc_owner(message):
         return
     if not settings.telethon_readonly_poc_enabled:
-        await message.answer("PoC выключен. После PR включи TELETHON_READONLY_POC_ENABLED в Render Environment.")
+        await message.answer("Функция выключена. Включи TELETHON_READONLY_POC_ENABLED в Render Environment после настройки Turso и ключа шифрования.")
         return
     try:
         if await telethon_readonly_poc.authorized():
@@ -2046,7 +2059,17 @@ async def telethon_readonly_poc_handler(message: Message):
             await message.answer(status)
     except Exception as exc:
         logging.warning("Telethon PoC start failed (%s)", type(exc).__name__)
-        await message.answer(f"❌ Не удалось запустить PoC ({type(exc).__name__}). Подробности смотри в Render Logs.")
+        if isinstance(exc, AgentSessionStorageNotConfigured):
+            await message.answer(f"⚙️ {exc}")
+        elif isinstance(exc, AgentSessionDecryptionError):
+            await message.answer(
+                "🔐 Сохранённая сессия не расшифрована. Я её не удалял и не перезаписывал. "
+                "Проверь, что AGENT_SESSION_ENCRYPTION_KEY совпадает с исходным ключом."
+            )
+        elif isinstance(exc, AgentSessionOwnerMismatch):
+            await message.answer(str(exc))
+        else:
+            await message.answer(f"❌ Не удалось запустить PoC ({type(exc).__name__}). Подробности смотри в Render Logs.")
 
 
 @dp.callback_query(F.data.startswith("telethonpoc:"))
@@ -2069,16 +2092,40 @@ async def telethon_readonly_poc_callback(callback: CallbackQuery):
         chat_id = int(raw_chat_id)
         if action == "group":
             title, messages = await telethon_readonly_poc.recent_messages(chat_id)
+            selected_ids = await asyncio.to_thread(
+                AgentSessionStore.selected_chat_ids,
+                settings.secretary_owner_user_id,
+            )
+            is_selected = chat_id in selected_ids
             lines = [f"📖 {title} — последние {len(messages)} сообщений (только просмотр):", ""]
             for item in messages:
                 lines.append(f"[{item['date']}] sender {item['sender_id']}:\n{item['text']}")
             if not messages:
                 lines.append("В группе пока нет сообщений.")
             markup = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(
+                    text="✅ Убрать из списка агента" if is_selected else "📌 Добавить в список агента",
+                    callback_data=f"telethonpoc:select:{chat_id}",
+                )],
                 [InlineKeyboardButton(text="👂 Ждать одно новое сообщение", callback_data=f"telethonpoc:listen:{chat_id}")],
                 [InlineKeyboardButton(text="⬅️ Список групп", callback_data="telethonpoc:groups")],
             ])
             await callback.message.edit_text("\n\n".join(lines)[:3900], reply_markup=markup)
+            return
+        if action == "select":
+            title = telethon_readonly_poc.group_title(chat_id)
+            selected = await asyncio.to_thread(
+                AgentSessionStore.toggle_selected_chat,
+                settings.secretary_owner_user_id,
+                chat_id,
+                title,
+            )
+            await callback.message.answer(
+                "✅ Группа добавлена в список для следующих этапов. Автоматический мониторинг пока выключен."
+                if selected else
+                "Группа удалена из списка агента."
+            )
+            await _show_telethon_groups(callback)
             return
         if action == "listen":
             progress = await callback.message.answer("👂 Жду одно новое сообщение в выбранной группе, максимум 2 минуты…")
@@ -2101,8 +2148,12 @@ async def telethon_readonly_poc_callback(callback: CallbackQuery):
 async def telethon_readonly_poc_stop_handler(message: Message):
     if not _is_telethon_poc_owner(message):
         return
+    await asyncio.to_thread(
+        AgentSessionStore.disable_all_monitoring,
+        settings.secretary_owner_user_id,
+    )
     await telethon_readonly_poc.close()
-    await message.answer("PoC отключён, временная Telegram-сессия очищена из памяти. Следующий вход — через /telethonpoc.")
+    await message.answer("Соединение и мониторинг остановлены; сохранённая сессия осталась в Turso. Мониторинг можно снова включить в Secretary → Агент → Группы.")
 
 
 @dp.message(Command("backup"))
@@ -3851,6 +3902,140 @@ async def rss_feed_worker():
         await asyncio.sleep(900)
 
 
+async def _secretary_agent_question(question: str, task_id: str | None = None) -> str:
+    if not settings.agent_enabled:
+        raise RuntimeError("Secretary Agent is disabled.")
+    if not settings.telethon_readonly_poc_enabled:
+        raise RuntimeError("Telegram group access is disabled.")
+    if not settings.chatgpt_agent_url or not settings.chatgpt_agent_token:
+        raise RuntimeError("SIWC agent endpoint is not configured.")
+    client = AgentClient(settings.chatgpt_agent_url, settings.chatgpt_agent_token)
+    return await answer_selected_group_question(
+        client,
+        telethon_readonly_poc,
+        settings.secretary_owner_user_id,
+        question,
+        task_id=task_id,
+    )
+
+
+async def _secretary_agent_groups() -> list[tuple[int, str, bool, bool]]:
+    groups = await telethon_readonly_poc.list_groups()
+    selected_ids = await asyncio.to_thread(
+        AgentSessionStore.selected_chat_ids,
+        settings.secretary_owner_user_id,
+    )
+    monitored_ids = await asyncio.to_thread(
+        AgentSessionStore.monitoring_status,
+        settings.secretary_owner_user_id,
+    )
+    return [(chat_id, title, chat_id in selected_ids, chat_id in monitored_ids) for chat_id, title in groups]
+
+
+async def _secretary_agent_toggle_group(chat_id: int) -> bool:
+    groups = await telethon_readonly_poc.list_groups()
+    title = next((name for group_id, name in groups if group_id == int(chat_id)), None)
+    if title is None:
+        raise ValueError("Group is no longer available in the Telegram account's recent dialogs.")
+    return await asyncio.to_thread(
+        AgentSessionStore.toggle_selected_chat,
+        settings.secretary_owner_user_id,
+        int(chat_id),
+        title,
+    )
+
+
+async def _secretary_agent_toggle_monitor(chat_id: int) -> bool | None:
+    return await asyncio.to_thread(
+        AgentSessionStore.toggle_monitoring,
+        settings.secretary_owner_user_id,
+        int(chat_id),
+    )
+
+
+async def _secretary_agent_group_action_modes() -> dict[int, dict[str, bool]]:
+    return await asyncio.to_thread(
+        AgentSessionStore.group_action_modes, settings.secretary_owner_user_id,
+    )
+
+
+async def _secretary_agent_toggle_group_action(chat_id: int, action: str) -> bool:
+    if action == "analysis" and not settings.agent_enabled:
+        raise RuntimeError("Агент отключён общим флагом AGENT_ENABLED в Render.")
+    if action == "memory":
+        modes = await asyncio.to_thread(
+            AgentSessionStore.group_action_modes, settings.secretary_owner_user_id,
+        )
+        if not modes.get(int(chat_id), {}).get("auto_memory") and await asyncio.to_thread(
+            AgentArchiveStore.get_config, settings.secretary_owner_user_id,
+        ) is None:
+            raise RuntimeError("Для хранения памяти сначала подключи приватный архив.")
+    if action == "reply" and not settings.agent_allow_replies:
+        raise RuntimeError("Автоответы отключены общим флагом AGENT_ALLOW_REPLIES в Render.")
+    if action == "reactions" and not settings.agent_allow_reactions:
+        raise RuntimeError("Реакции отключены общим флагом AGENT_ALLOW_REACTIONS в Render.")
+    return await asyncio.to_thread(
+        AgentSessionStore.toggle_group_action, settings.secretary_owner_user_id, int(chat_id), action,
+    )
+
+
+async def _secretary_agent_archive_modes() -> dict[int, str]:
+    return await asyncio.to_thread(AgentSessionStore.archive_modes, settings.secretary_owner_user_id)
+
+
+async def _secretary_agent_set_archive_mode(chat_id: int, mode: str) -> str:
+    if mode != "none" and await asyncio.to_thread(
+        AgentArchiveStore.get_config, settings.secretary_owner_user_id,
+    ) is None:
+        raise RuntimeError("Сначала подключи приватную группу в разделе «Архив».")
+    return await asyncio.to_thread(
+        AgentSessionStore.set_archive_mode, settings.secretary_owner_user_id, int(chat_id), mode,
+    )
+
+
+async def _secretary_agent_archive_groups() -> list[tuple[int, str]]:
+    return await telethon_readonly_poc.list_groups()
+
+
+async def _secretary_agent_archive_config() -> dict | None:
+    return await asyncio.to_thread(
+        AgentArchiveStore.get_config,
+        settings.secretary_owner_user_id,
+    )
+
+
+async def _secretary_agent_archive_configure(chat_id: int) -> dict:
+    return await telethon_readonly_poc.configure_archive(int(chat_id))
+
+
+async def _secretary_agent_archive_clear() -> bool:
+    cleared = await asyncio.to_thread(
+        AgentArchiveStore.clear_config,
+        settings.secretary_owner_user_id,
+    )
+    if cleared:
+        await asyncio.to_thread(
+            AgentSessionStore.disable_archive_dependent_modes, settings.secretary_owner_user_id,
+        )
+    return cleared
+
+
+async def _secretary_agent_backfill(peer_id: int, days: int, limit: int, task_id: str) -> dict[str, int]:
+    return await telethon_readonly_poc.backfill_selected_group(peer_id, days=days, limit=limit, task_id=task_id)
+
+
+async def _secretary_agent_write_memory(scope_type: str, scope_key: str, content: str) -> dict[str, Any]:
+    return await telethon_readonly_poc.write_memory(scope_type, scope_key, content)
+
+
+async def _secretary_agent_confirm_action(action_id: str) -> dict[str, Any]:
+    return await telethon_readonly_poc.confirm_action(action_id, owner_confirmed=True)
+
+
+async def _secretary_agent_reject_action(action_id: str) -> str:
+    return await telethon_readonly_poc.reject_action(action_id, owner_user_id=settings.secretary_owner_user_id)
+
+
 @dp.callback_query(F.data == "go_home")
 async def go_home_handler(callback: CallbackQuery, state: FSMContext):
     await state.clear()
@@ -3861,7 +4046,31 @@ async def main():
     global health_server
     init_db()
     await _restore_pending_media_groups()
-    secretary_service = SecretaryService(settings) if settings.secretary_bot_token else None
+    secretary_service = (
+        SecretaryService(
+            settings,
+            agent_question_handler=_secretary_agent_question,
+            agent_groups_handler=_secretary_agent_groups,
+            agent_group_toggle_handler=_secretary_agent_toggle_group,
+            agent_monitor_toggle_handler=_secretary_agent_toggle_monitor,
+            agent_group_action_modes_handler=_secretary_agent_group_action_modes,
+            agent_group_action_toggle_handler=_secretary_agent_toggle_group_action,
+            agent_archive_groups_handler=_secretary_agent_archive_groups,
+            agent_archive_config_handler=_secretary_agent_archive_config,
+            agent_archive_clear_handler=_secretary_agent_archive_clear,
+            agent_archive_configure_handler=_secretary_agent_archive_configure,
+            agent_archive_modes_handler=_secretary_agent_archive_modes,
+            agent_archive_mode_set_handler=_secretary_agent_set_archive_mode,
+            agent_backfill_handler=_secretary_agent_backfill,
+            agent_memory_write_handler=_secretary_agent_write_memory,
+            agent_confirm_action_handler=_secretary_agent_confirm_action,
+            agent_reject_action_handler=_secretary_agent_reject_action,
+        )
+        if settings.secretary_bot_token else None
+    )
+    if secretary_service:
+        telethon_readonly_poc.set_notification_sender(secretary_service.send_agent_notification)
+        telethon_readonly_poc.set_action_proposal_sender(secretary_service.send_agent_action_proposal)
 
     try:
         webhook = await bot.get_webhook_info()
@@ -3893,7 +4102,13 @@ async def main():
             interval_seconds=settings.backup_interval_hours * 3600,
         )
     )
+    agent_monitor_task = None
     secretary_task = asyncio.create_task(secretary_service.run()) if secretary_service else None
+    if settings.agent_enabled and settings.telethon_readonly_poc_enabled:
+        agent_monitor_task = asyncio.create_task(
+            telethon_readonly_poc.monitor_selected_groups(),
+            name="secretary-agent-telegram-monitor",
+        )
     if secretary_task:
         def log_secretary_failure(task: asyncio.Task):
             if task.cancelled():
@@ -3912,6 +4127,8 @@ async def main():
         reminder_task.cancel()
         rss_task.cancel()
         backup_task.cancel()
+        if agent_monitor_task:
+            agent_monitor_task.cancel()
         if secretary_task:
             secretary_task.cancel()
         with suppress(asyncio.CancelledError):
@@ -3920,6 +4137,9 @@ async def main():
             await rss_task
         with suppress(asyncio.CancelledError):
             await backup_task
+        if agent_monitor_task:
+            with suppress(asyncio.CancelledError):
+                await agent_monitor_task
         if secretary_task:
             with suppress(asyncio.CancelledError, Exception):
                 await secretary_task

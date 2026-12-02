@@ -1,0 +1,786 @@
+"""Encrypted persistence for the owner's Telegram user session and group list."""
+
+from __future__ import annotations
+
+import base64
+import os
+import time
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from src.db.database import get_connection
+
+_SESSION_AAD = b"utilbot-agent-telegram-session:v1"
+_INBOX_MAX_ROWS = 5000
+
+
+class AgentSessionDecryptionError(RuntimeError):
+    """Stored credential is intact but cannot be opened with the configured key."""
+
+
+def decode_session_key(encoded_key: str) -> bytes:
+    value = (encoded_key or "").strip()
+    if not value:
+        raise RuntimeError("AGENT_SESSION_ENCRYPTION_KEY is not configured.")
+    padded = value + "=" * (-len(value) % 4)
+    try:
+        key = base64.b64decode(padded, altchars=b"-_", validate=True)
+    except Exception as exc:
+        raise RuntimeError("AGENT_SESSION_ENCRYPTION_KEY must be URL-safe base64 for 32 random bytes.") from exc
+    if len(key) != 32:
+        raise RuntimeError("AGENT_SESSION_ENCRYPTION_KEY must decode to exactly 32 bytes.")
+    return key
+
+
+def encrypt_session(session_string: str, encoded_key: str) -> str:
+    if not isinstance(session_string, str) or not session_string or len(session_string) > 8192:
+        raise ValueError("Telethon session is empty or unexpectedly large.")
+    nonce = os.urandom(12)
+    ciphertext = AESGCM(decode_session_key(encoded_key)).encrypt(nonce, session_string.encode("utf-8"), _SESSION_AAD)
+    envelope = base64.urlsafe_b64encode(nonce + ciphertext).decode("ascii").rstrip("=")
+    return f"v1.{envelope}"
+
+
+def decrypt_session(envelope: str, encoded_key: str) -> str:
+    if not isinstance(envelope, str) or not envelope.startswith("v1."):
+        raise AgentSessionDecryptionError("Stored Telegram session has an unsupported envelope version.")
+    payload = envelope[3:]
+    padded = payload + "=" * (-len(payload) % 4)
+    try:
+        raw = base64.b64decode(padded, altchars=b"-_", validate=True)
+        if len(raw) < 12 + 16:
+            raise ValueError("truncated envelope")
+        plaintext = AESGCM(decode_session_key(encoded_key)).decrypt(raw[:12], raw[12:], _SESSION_AAD)
+        session = plaintext.decode("utf-8")
+    except InvalidTag as exc:
+        raise AgentSessionDecryptionError(
+            "Stored Telegram session could not be decrypted; check the encryption key."
+        ) from exc
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise AgentSessionDecryptionError("Stored Telegram session envelope is invalid.") from exc
+    if not session:
+        raise AgentSessionDecryptionError("Stored Telegram session is empty.")
+    return session
+
+
+def _trim_agent_inbox(conn) -> None:
+    """Trim only terminal inbox rows; preserve work that may still need recovery."""
+    count_row = conn.execute("SELECT COUNT(*) AS row_count FROM agent_inbox").fetchone()
+    excess = max(0, int(count_row["row_count"] or 0) - _INBOX_MAX_ROWS)
+    if not excess:
+        return
+    conn.execute(
+        """DELETE FROM agent_inbox WHERE rowid IN (
+               SELECT i.rowid FROM agent_inbox i
+               LEFT JOIN agent_archive_refs a
+                 ON a.source_peer_id=i.peer_id AND a.source_message_id=i.message_id
+               WHERE i.status NOT IN ('archive_pending', 'archive_uncertain')
+                 AND i.analysis_status NOT IN ('queued', 'processing')
+                 AND i.reaction_status NOT IN ('queued', 'sending')
+                 AND NOT (i.analysis_status='classified' AND i.analysis_label='DIGEST')
+                 AND (a.copy_status IS NULL OR a.copy_status IN ('copied', 'skipped'))
+               ORDER BY i.received_at ASC LIMIT ?
+           )""",
+        (excess,),
+    )
+
+
+class AgentSessionStore:
+    def __init__(self, encryption_key: str):
+        self._encryption_key = encryption_key
+
+    def load_session(self, owner_user_id: int) -> str | None:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT encrypted_session FROM agent_telegram_sessions WHERE owner_user_id = ?",
+                (int(owner_user_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            return decrypt_session(row["encrypted_session"], self._encryption_key)
+        finally:
+            conn.close()
+
+    def save_session(self, owner_user_id: int, telegram_user_id: int, username: str | None, session_string: str) -> None:
+        encrypted = encrypt_session(session_string, self._encryption_key)
+        conn = get_connection()
+        try:
+            conn.execute(
+                """INSERT INTO agent_telegram_sessions
+                   (owner_user_id, telegram_user_id, telegram_username, encrypted_session, updated_at)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(owner_user_id) DO UPDATE SET
+                     telegram_user_id = excluded.telegram_user_id,
+                     telegram_username = excluded.telegram_username,
+                     encrypted_session = excluded.encrypted_session,
+                     updated_at = excluded.updated_at""",
+                (int(owner_user_id), int(telegram_user_id), (username or "")[:64] or None, encrypted, time.time()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def emergency_stopped() -> bool:
+        conn = get_connection()
+        try:
+            row = conn.execute("SELECT value FROM agent_settings WHERE key='agent_emergency_stop'").fetchone()
+            return bool(row and str(row["value"]) == "1")
+        finally:
+            conn.close()
+
+    @staticmethod
+    def set_emergency_stop(stopped: bool) -> bool:
+        conn = get_connection()
+        try:
+            conn.execute(
+                """INSERT INTO agent_settings(key, value, updated_at) VALUES ('agent_emergency_stop', ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+                ("1" if stopped else "0", time.time()),
+            )
+            if stopped:
+                conn.execute(
+                    "UPDATE agent_inbox SET reaction_status='off' WHERE reaction_status='queued'",
+                )
+            conn.commit()
+            return bool(stopped)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def scheduled_summaries_enabled() -> bool:
+        conn = get_connection()
+        try:
+            row = conn.execute("SELECT value FROM agent_settings WHERE key='agent_scheduled_summaries'").fetchone()
+            return bool(row and str(row["value"]) == "1")
+        finally:
+            conn.close()
+
+    @staticmethod
+    def set_scheduled_summaries_enabled(enabled: bool) -> bool:
+        conn = get_connection()
+        try:
+            conn.execute(
+                """INSERT INTO agent_settings(key, value, updated_at) VALUES ('agent_scheduled_summaries', ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+                ("1" if enabled else "0", time.time()),
+            )
+            conn.commit()
+            return bool(enabled)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def owner_interests() -> str:
+        conn = get_connection()
+        try:
+            row = conn.execute("SELECT value FROM agent_settings WHERE key='agent_owner_interests'").fetchone()
+            return str(row["value"] or "")[:800] if row else ""
+        finally:
+            conn.close()
+
+    @staticmethod
+    def set_owner_interests(value: str) -> str:
+        clean = " ".join((value or "").split())[:800]
+        conn = get_connection()
+        try:
+            conn.execute(
+                """INSERT INTO agent_settings(key, value, updated_at) VALUES ('agent_owner_interests', ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+                (clean, time.time()),
+            )
+            conn.commit()
+            return clean
+        finally:
+            conn.close()
+
+    @staticmethod
+    def selected_chat_ids(owner_user_id: int) -> set[int]:
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT chat_id FROM agent_selected_chats WHERE owner_user_id = ?",
+                (int(owner_user_id),),
+            ).fetchall()
+            return {int(row["chat_id"]) for row in rows}
+        finally:
+            conn.close()
+
+    @staticmethod
+    def toggle_selected_chat(owner_user_id: int, chat_id: int, title: str) -> bool:
+        conn = get_connection()
+        try:
+            existing = conn.execute(
+                "SELECT 1 FROM agent_selected_chats WHERE owner_user_id = ? AND chat_id = ?",
+                (int(owner_user_id), int(chat_id)),
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    "DELETE FROM agent_selected_chats WHERE owner_user_id = ? AND chat_id = ?",
+                    (int(owner_user_id), int(chat_id)),
+                )
+                conn.execute(
+                    """UPDATE agent_groups SET enabled=0, monitor_enabled=0,
+                       auto_analysis=0, auto_archive=0, archive_mode='none', auto_reply=0,
+                       auto_reactions=0, auto_memory=0, updated_at=?
+                       WHERE owner_user_id=? AND peer_id=?""",
+                    (time.time(), int(owner_user_id), int(chat_id)),
+                )
+                conn.execute(
+                    "UPDATE agent_inbox SET status='archive_skipped' "
+                    "WHERE peer_id=? AND status='archive_pending'",
+                    (int(chat_id),),
+                )
+                conn.execute(
+                    "UPDATE agent_inbox SET reaction_status='off' WHERE peer_id=? AND reaction_status='queued'",
+                    (int(chat_id),),
+                )
+                selected = False
+            else:
+                conn.execute(
+                    """INSERT INTO agent_selected_chats (owner_user_id, chat_id, title, selected_at)
+                       VALUES (?, ?, ?, ?)""",
+                    (int(owner_user_id), int(chat_id), (title or "")[:200], time.time()),
+                )
+                conn.execute(
+                    """INSERT INTO agent_groups
+                       (owner_user_id, peer_id, title, peer_type, enabled, updated_at)
+                       VALUES (?, ?, ?, 'group', 1, ?)
+                       ON CONFLICT(owner_user_id, peer_id) DO UPDATE SET
+                         title=excluded.title, enabled=1, updated_at=excluded.updated_at""",
+                    (int(owner_user_id), int(chat_id), (title or "")[:200], time.time()),
+                )
+                selected = True
+            conn.commit()
+            return selected
+        finally:
+            conn.close()
+
+    @staticmethod
+    def toggle_monitoring(owner_user_id: int, chat_id: int) -> bool | None:
+        conn = get_connection()
+        try:
+            selected = conn.execute(
+                "SELECT title FROM agent_selected_chats WHERE owner_user_id=? AND chat_id=?",
+                (int(owner_user_id), int(chat_id)),
+            ).fetchone()
+            if not selected:
+                return False
+            now = time.time()
+            conn.execute(
+                """INSERT INTO agent_groups
+                   (owner_user_id, peer_id, title, peer_type, enabled, updated_at)
+                   VALUES (?, ?, ?, 'group', 1, ?)
+                   ON CONFLICT(owner_user_id, peer_id) DO UPDATE SET
+                     title=excluded.title, enabled=1, updated_at=excluded.updated_at""",
+                (int(owner_user_id), int(chat_id), str(selected["title"] or "")[:200], now),
+            )
+            row = conn.execute(
+                "SELECT monitor_enabled FROM agent_groups WHERE owner_user_id=? AND peer_id=?",
+                (int(owner_user_id), int(chat_id)),
+            ).fetchone()
+            enabled = not bool(row["monitor_enabled"] if row else 0)
+            conn.execute(
+                "UPDATE agent_groups SET monitor_enabled=?, updated_at=? WHERE owner_user_id=? AND peer_id=?",
+                (1 if enabled else 0, now, int(owner_user_id), int(chat_id)),
+            )
+            if not enabled:
+                conn.execute(
+                    "UPDATE agent_inbox SET reaction_status='off' WHERE peer_id=? AND reaction_status='queued'",
+                    (int(chat_id),),
+                )
+            conn.commit()
+            return enabled
+        finally:
+            conn.close()
+
+    @staticmethod
+    def monitoring_chat_ids(owner_user_id: int) -> set[int]:
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT peer_id FROM agent_groups WHERE owner_user_id=? AND enabled=1 AND monitor_enabled=1",
+                (int(owner_user_id),),
+            ).fetchall()
+            return {int(row["peer_id"]) for row in rows}
+        finally:
+            conn.close()
+
+    @staticmethod
+    def archive_modes(owner_user_id: int) -> dict[int, str]:
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT peer_id, archive_mode FROM agent_groups WHERE owner_user_id=? AND enabled=1",
+                (int(owner_user_id),),
+            ).fetchall()
+            return {int(row["peer_id"]): str(row["archive_mode"] or "none") for row in rows}
+        finally:
+            conn.close()
+
+    @staticmethod
+    def set_archive_mode(owner_user_id: int, chat_id: int, mode: str) -> str:
+        if mode not in {"none", "important", "all"}:
+            raise ValueError("Invalid archive mode.")
+        conn = get_connection()
+        try:
+            selected = conn.execute(
+                "SELECT title FROM agent_selected_chats WHERE owner_user_id=? AND chat_id=?",
+                (int(owner_user_id), int(chat_id)),
+            ).fetchone()
+            if not selected:
+                raise PermissionError("Group is not selected by the owner.")
+            now = time.time()
+            conn.execute(
+                """INSERT INTO agent_groups (owner_user_id, peer_id, title, enabled, archive_mode,
+                   auto_archive, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?)
+                   ON CONFLICT(owner_user_id, peer_id) DO UPDATE SET
+                     archive_mode=excluded.archive_mode, auto_archive=excluded.auto_archive, updated_at=excluded.updated_at""",
+                (int(owner_user_id), int(chat_id), str(selected["title"] or "")[:200], mode,
+                 1 if mode != "none" else 0, now),
+            )
+            if mode == "none":
+                conn.execute(
+                    "UPDATE agent_inbox SET status='archive_skipped' "
+                    "WHERE peer_id=? AND status='archive_pending'",
+                    (int(chat_id),),
+                )
+            elif mode == "important":
+                conn.execute(
+                    """UPDATE agent_inbox SET status='archive_skipped'
+                       WHERE peer_id=? AND status='archive_pending'
+                         AND NOT (analysis_status='classified' AND analysis_label IN ('SAVE','DIGEST','HIGH'))""",
+                    (int(chat_id),),
+                )
+            conn.commit()
+            return mode
+        finally:
+            conn.close()
+
+    @staticmethod
+    def disable_archive_dependent_modes(owner_user_id: int) -> None:
+        conn = get_connection()
+        try:
+            conn.execute(
+                "UPDATE agent_groups SET archive_mode='none', auto_archive=0, auto_memory=0, updated_at=? WHERE owner_user_id=?",
+                (time.time(), int(owner_user_id)),
+            )
+            conn.execute(
+                """UPDATE agent_inbox SET status='archive_skipped'
+                   WHERE status='archive_pending'""",
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def group_action_modes(owner_user_id: int) -> dict[int, dict[str, bool]]:
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT peer_id, auto_analysis, auto_reply, auto_reactions, auto_memory FROM agent_groups WHERE owner_user_id=? AND enabled=1",
+                (int(owner_user_id),),
+            ).fetchall()
+            return {int(row["peer_id"]): {"auto_analysis": bool(row["auto_analysis"]),
+                    "auto_reply": bool(row["auto_reply"]),
+                    "auto_reactions": bool(row["auto_reactions"]),
+                    "auto_memory": bool(row["auto_memory"])} for row in rows}
+        finally:
+            conn.close()
+
+    @staticmethod
+    def toggle_group_action(owner_user_id: int, chat_id: int, action: str) -> bool:
+        column = {"analysis": "auto_analysis", "reply": "auto_reply", "reactions": "auto_reactions",
+                  "memory": "auto_memory"}.get(action)
+        if not column:
+            raise ValueError("Invalid automatic group action.")
+        conn = get_connection()
+        try:
+            selected = conn.execute(
+                "SELECT title FROM agent_selected_chats WHERE owner_user_id=? AND chat_id=?",
+                (int(owner_user_id), int(chat_id)),
+            ).fetchone()
+            if not selected:
+                raise PermissionError("Group is not selected by the owner.")
+            now = time.time()
+            conn.execute(
+                """INSERT INTO agent_groups (owner_user_id, peer_id, title, enabled, updated_at)
+                   VALUES (?, ?, ?, 1, ?) ON CONFLICT(owner_user_id, peer_id) DO NOTHING""",
+                (int(owner_user_id), int(chat_id), str(selected["title"] or "")[:200], now),
+            )
+            row = conn.execute(
+                f"SELECT {column} AS enabled, monitor_enabled FROM agent_groups WHERE owner_user_id=? AND peer_id=?",
+                (int(owner_user_id), int(chat_id)),
+            ).fetchone()
+            enabled = not bool(row["enabled"] if row else 0)
+            if enabled and not bool(row["monitor_enabled"] if row else 0):
+                raise RuntimeError("Сначала включи мониторинг группы.")
+            conn.execute(
+                f"UPDATE agent_groups SET {column}=?, updated_at=? WHERE owner_user_id=? AND peer_id=?",
+                (1 if enabled else 0, now, int(owner_user_id), int(chat_id)),
+            )
+            if action == "reactions" and not enabled:
+                conn.execute(
+                    "UPDATE agent_inbox SET reaction_status='off' WHERE peer_id=? AND reaction_status='queued'",
+                    (int(chat_id),),
+                )
+            conn.commit()
+            return enabled
+        finally:
+            conn.close()
+
+    @staticmethod
+    def pending_reaction_messages(owner_user_id: int, limit: int = 20) -> list[tuple[int, int]]:
+        now = time.time()
+        conn = get_connection()
+        try:
+            conn.execute(
+                "UPDATE agent_inbox SET reaction_status='uncertain' WHERE reaction_status='sending' AND received_at<?",
+                (now - 600,),
+            )
+            rows = conn.execute(
+                """SELECT i.peer_id, i.message_id FROM agent_inbox i JOIN agent_groups g
+                   ON g.owner_user_id=? AND g.peer_id=i.peer_id
+                   WHERE i.reaction_status='queued' AND (i.reaction_next_at IS NULL OR i.reaction_next_at<=?)
+                     AND g.enabled=1 AND g.monitor_enabled=1 AND g.auto_reactions=1
+                   ORDER BY i.received_at LIMIT ?""",
+                (int(owner_user_id), now, max(1, min(int(limit), 50))),
+            ).fetchall()
+            result = []
+            for row in rows:
+                key = (int(row["peer_id"]), int(row["message_id"]))
+                cur = conn.execute(
+                    "UPDATE agent_inbox SET reaction_status='sending' WHERE peer_id=? AND message_id=? AND reaction_status='queued'",
+                    key,
+                )
+                if cur.rowcount:
+                    result.append(key)
+            conn.commit()
+            return result
+        finally:
+            conn.close()
+
+    @staticmethod
+    def finish_reaction(peer_id: int, message_id: int, status: str, *, retry_after: int | None = None) -> None:
+        if status not in {"sent", "uncertain", "failed", "queued", "off"}:
+            raise ValueError("Invalid automatic reaction state.")
+        conn = get_connection()
+        try:
+            next_at = time.time() + max(1, min(int(retry_after or 1), 3600)) if status == "queued" else None
+            conn.execute(
+                "UPDATE agent_inbox SET reaction_status=?, reaction_next_at=? WHERE peer_id=? AND message_id=? AND reaction_status='sending'",
+                (status, next_at, int(peer_id), int(message_id)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def monitoring_checkpoints(owner_user_id: int) -> dict[int, int]:
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                """SELECT peer_id, last_seen_message_id FROM agent_groups
+                   WHERE owner_user_id=? AND enabled=1 AND monitor_enabled=1""",
+                (int(owner_user_id),),
+            ).fetchall()
+            return {int(row["peer_id"]): int(row["last_seen_message_id"] or 0) for row in rows}
+        finally:
+            conn.close()
+
+    @staticmethod
+    def advance_group_cursor(owner_user_id: int, peer_id: int, message_id: int) -> None:
+        conn = get_connection()
+        try:
+            conn.execute(
+                """UPDATE agent_groups SET last_seen_message_id=MAX(last_seen_message_id, ?), updated_at=?
+                   WHERE owner_user_id=? AND peer_id=? AND enabled=1 AND monitor_enabled=1""",
+                (int(message_id), time.time(), int(owner_user_id), int(peer_id)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def record_incoming_batch(owner_user_id: int, peer_id: int, messages: list[dict], *,
+                              advance_cursor: bool = True) -> None:
+        if not messages:
+            return
+        conn = get_connection()
+        try:
+            monitored = conn.execute(
+                """SELECT archive_mode, auto_analysis, auto_reply, auto_reactions, auto_memory FROM agent_groups WHERE owner_user_id=? AND peer_id=?
+                   AND enabled=1 AND monitor_enabled=1""",
+                (int(owner_user_id), int(peer_id)),
+            ).fetchone()
+            if not monitored:
+                return
+            now = time.time()
+            max_message_id = 0
+            inbox_status = "archive_pending" if str(monitored["archive_mode"] or "none") == "all" else "observed"
+            analysis_status = "queued" if bool(monitored["auto_analysis"]) or bool(monitored["auto_reply"]) or bool(monitored["auto_memory"]) or str(monitored["archive_mode"] or "none") == "important" else "idle"
+            reaction_status = "queued" if bool(monitored["auto_reactions"]) else "off"
+            for item in messages:
+                message_id = int(item["message_id"])
+                max_message_id = max(max_message_id, message_id)
+                conn.execute(
+                    """INSERT OR IGNORE INTO agent_inbox
+                       (peer_id, message_id, message_date, sender_id, media_type, status, analysis_status, received_at, reaction_status)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (int(peer_id), message_id, item.get("message_date"), item.get("sender_id"),
+                     (item.get("media_type") or "")[:32] or None, inbox_status, analysis_status, now, reaction_status),
+                )
+            if max_message_id and advance_cursor:
+                conn.execute(
+                    """UPDATE agent_groups SET last_seen_message_id=MAX(last_seen_message_id, ?), updated_at=?
+                       WHERE owner_user_id=? AND peer_id=? AND enabled=1 AND monitor_enabled=1""",
+                    (max_message_id, now, int(owner_user_id), int(peer_id)),
+                )
+            _trim_agent_inbox(conn)
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def monitoring_status(owner_user_id: int) -> set[int]:
+        return AgentSessionStore.monitoring_chat_ids(owner_user_id)
+
+    @staticmethod
+    def pending_archive_messages(owner_user_id: int, limit: int = 5) -> list[tuple[int, int]]:
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                """SELECT i.peer_id, i.message_id FROM agent_inbox i
+                   JOIN agent_groups g ON g.owner_user_id=? AND g.peer_id=i.peer_id
+                   WHERE i.status='archive_pending' AND g.enabled=1 AND g.monitor_enabled=1
+                     AND (g.archive_mode='all' OR
+                          (g.archive_mode='important' AND i.analysis_status IN ('classified','done')
+                           AND i.analysis_label IN ('SAVE','DIGEST','HIGH')))
+                   ORDER BY i.received_at ASC LIMIT ?""",
+                (int(owner_user_id), max(1, min(int(limit), 25))),
+            ).fetchall()
+            return [(int(row["peer_id"]), int(row["message_id"])) for row in rows]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def set_inbox_status(peer_id: int, message_id: int, status: str) -> None:
+        if status not in {"observed", "archive_pending", "archived", "archive_uncertain", "archive_skipped"}:
+            raise ValueError("Invalid inbox status.")
+        conn = get_connection()
+        try:
+            conn.execute(
+                "UPDATE agent_inbox SET status=? WHERE peer_id=? AND message_id=?",
+                (status, int(peer_id), int(message_id)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def claim_analysis_batch(owner_user_id: int, limit: int = 30) -> list[tuple[int, int]]:
+        now = time.time()
+        conn = get_connection()
+        try:
+            conn.execute(
+                """UPDATE agent_inbox SET analysis_status='queued'
+                   WHERE analysis_status='processing' AND received_at < ?""",
+                (now - 600,),
+            )
+            rows = conn.execute(
+                """SELECT i.peer_id, i.message_id FROM agent_inbox i
+                   JOIN agent_groups g ON g.owner_user_id=? AND g.peer_id=i.peer_id
+                   WHERE i.analysis_status='queued' AND i.received_at<=? AND g.enabled=1 AND g.monitor_enabled=1
+                     AND (g.auto_analysis=1 OR g.auto_reply=1 OR g.auto_memory=1 OR g.archive_mode='important')
+                   ORDER BY i.received_at ASC LIMIT ?""",
+                (int(owner_user_id), now - 15, max(1, min(int(limit), 30))),
+            ).fetchall()
+            claimed: list[tuple[int, int]] = []
+            for row in rows:
+                peer_id, message_id = int(row["peer_id"]), int(row["message_id"])
+                cursor = conn.execute(
+                    "UPDATE agent_inbox SET analysis_status='processing' WHERE peer_id=? AND message_id=? AND analysis_status='queued'",
+                    (peer_id, message_id),
+                )
+                if cursor.rowcount == 1:
+                    claimed.append((peer_id, message_id))
+            conn.commit()
+            return claimed
+        finally:
+            conn.close()
+
+    @staticmethod
+    def finish_analysis(peer_id: int, message_id: int, label: str, reason: str) -> None:
+        if label not in {"IGNORE", "SAVE", "DIGEST", "HIGH"}:
+            raise ValueError("Invalid agent classification.")
+        conn = get_connection()
+        try:
+            status = "done" if label == "IGNORE" else "classified"
+            group = conn.execute(
+                "SELECT archive_mode FROM agent_groups WHERE peer_id=? AND enabled=1 LIMIT 1",
+                (int(peer_id),),
+            ).fetchone()
+            archive_mode = str(group["archive_mode"] or "none") if group else "none"
+            inbox_status = "archive_pending" if label != "IGNORE" and archive_mode != "none" else "observed"
+            conn.execute(
+                """UPDATE agent_inbox SET status=?, analysis_status=?, analysis_label=?, analysis_reason=?
+                   WHERE peer_id=? AND message_id=? AND analysis_status='processing'""",
+                (inbox_status, status, label, (reason or "")[:180], int(peer_id), int(message_id)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def reset_analysis_batch(items: list[tuple[int, int]]) -> None:
+        if not items:
+            return
+        conn = get_connection()
+        try:
+            for peer_id, message_id in items:
+                conn.execute(
+                    "UPDATE agent_inbox SET analysis_status='queued' WHERE peer_id=? AND message_id=? AND analysis_status='processing'",
+                    (int(peer_id), int(message_id)),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def fail_analysis(peer_id: int, message_id: int) -> None:
+        conn = get_connection()
+        try:
+            conn.execute(
+                "UPDATE agent_inbox SET analysis_status='failed' WHERE peer_id=? AND message_id=? AND analysis_status='processing'",
+                (int(peer_id), int(message_id)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def reserve_daily_ai_request(day_key: str, limit: int = 20) -> bool:
+        key = f"agent_ai_budget:{day_key}"
+        conn = get_connection()
+        try:
+            conn.execute(
+                "DELETE FROM agent_settings WHERE (key LIKE 'agent_ai_budget:%' OR key LIKE 'agent_high_notice:%') AND updated_at<?",
+                (time.time() - 60 * 86400,),
+            )
+            row = conn.execute("SELECT value FROM agent_settings WHERE key=?", (key,)).fetchone()
+            used = int(row["value"]) if row else 0
+            if used >= max(0, int(limit)):
+                return False
+            conn.execute(
+                """INSERT INTO agent_settings(key, value, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+                (key, str(used + 1), time.time()),
+            )
+            conn.commit()
+            return True
+        finally:
+            conn.close()
+
+    @staticmethod
+    def reserve_daily_memory_update(day_key: str, peer_id: int, limit: int = 1) -> bool:
+        key = f"agent_memory_update:{day_key}:{int(peer_id)}"
+        conn = get_connection()
+        try:
+            row = conn.execute("SELECT value FROM agent_settings WHERE key=?", (key,)).fetchone()
+            used = int(row["value"]) if row else 0
+            if used >= max(0, int(limit)):
+                return False
+            conn.execute(
+                """INSERT INTO agent_settings(key, value, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+                (key, str(used + 1), time.time()),
+            )
+            conn.commit()
+            return True
+        finally:
+            conn.close()
+
+    @staticmethod
+    def daily_memory_update_available(day_key: str, peer_id: int, limit: int = 1) -> bool:
+        key = f"agent_memory_update:{day_key}:{int(peer_id)}"
+        conn = get_connection()
+        try:
+            row = conn.execute("SELECT value FROM agent_settings WHERE key=?", (key,)).fetchone()
+            return (int(row["value"]) if row else 0) < max(0, int(limit))
+        finally:
+            conn.close()
+
+    @staticmethod
+    def reserve_daily_high_notice(day_key: str, peer_id: int, limit: int = 5) -> bool:
+        key = f"agent_high_notice:{day_key}:{int(peer_id)}"
+        conn = get_connection()
+        try:
+            conn.execute(
+                "DELETE FROM agent_settings WHERE key LIKE 'agent_high_notice:%' AND updated_at<?",
+                (time.time() - 60 * 86400,),
+            )
+            row = conn.execute("SELECT value FROM agent_settings WHERE key=?", (key,)).fetchone()
+            used = int(row["value"]) if row else 0
+            if used >= max(0, int(limit)):
+                return False
+            conn.execute(
+                """INSERT INTO agent_settings(key, value, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+                (key, str(used + 1), time.time()),
+            )
+            conn.commit()
+            return True
+        finally:
+            conn.close()
+
+    @staticmethod
+    def disable_all_monitoring(owner_user_id: int) -> int:
+        conn = get_connection()
+        try:
+            cursor = conn.execute(
+                """UPDATE agent_groups SET monitor_enabled=0, updated_at=?
+                   WHERE owner_user_id=? AND monitor_enabled=1""",
+                (time.time(), int(owner_user_id)),
+            )
+            conn.execute(
+                "UPDATE agent_inbox SET reaction_status='off' WHERE reaction_status='queued'",
+            )
+            conn.commit()
+            return max(0, int(cursor.rowcount))
+        finally:
+            conn.close()
+
+    @staticmethod
+    def record_incoming_message(owner_user_id: int, peer_id: int, message_id: int, message_date: float | None,
+                                sender_id: int | None, media_type: str | None) -> None:
+        conn = get_connection()
+        try:
+            monitored = conn.execute(
+                """SELECT archive_mode, auto_analysis, auto_reply, auto_reactions, auto_memory FROM agent_groups WHERE owner_user_id=? AND peer_id=?
+                   AND enabled=1 AND monitor_enabled=1""",
+                (int(owner_user_id), int(peer_id)),
+            ).fetchone()
+            if not monitored:
+                return
+            conn.execute(
+                """INSERT OR IGNORE INTO agent_inbox
+                   (peer_id, message_id, message_date, sender_id, media_type, status, analysis_status, received_at, reaction_status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (int(peer_id), int(message_id), message_date, sender_id, (media_type or "")[:32] or None,
+                 "archive_pending" if str(monitored["archive_mode"] or "none") == "all" else "observed",
+                 "queued" if bool(monitored["auto_analysis"]) or bool(monitored["auto_reply"]) or bool(monitored["auto_memory"]) or str(monitored["archive_mode"] or "none") == "important" else "idle",
+                 time.time(), "queued" if bool(monitored["auto_reactions"]) else "off"),
+            )
+            conn.execute(
+                """UPDATE agent_groups SET last_seen_message_id=MAX(last_seen_message_id, ?), updated_at=?
+                   WHERE owner_user_id=? AND peer_id=? AND enabled=1 AND monitor_enabled=1""",
+                (int(message_id), time.time(), int(owner_user_id), int(peer_id)),
+            )
+            _trim_agent_inbox(conn)
+            conn.commit()
+        finally:
+            conn.close()

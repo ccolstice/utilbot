@@ -58,10 +58,14 @@ class Settings:
     chatgpt_ai_token: str
     chatgpt_agent_url: str
     chatgpt_agent_token: str
+    agent_enabled: bool
+    agent_allow_replies: bool
+    agent_allow_reactions: bool
     secretary_agent_poc_enabled: bool
     telethon_readonly_poc_enabled: bool
     telethon_api_id: int
     telethon_api_hash: str
+    agent_session_encryption_key: str
     groq_api_key: str
 
 
@@ -87,10 +91,14 @@ def get_settings() -> Settings:
     chatgpt_ai_token = os.getenv("CHATGPT_AI_TOKEN", "").strip()
     chatgpt_agent_url = os.getenv("CHATGPT_AGENT_URL", "").strip().rstrip("/")
     chatgpt_agent_token = os.getenv("CHATGPT_AGENT_TOKEN", "").strip()
+    agent_enabled = _env_bool("AGENT_ENABLED", "0")
+    agent_allow_replies = _env_bool("AGENT_ALLOW_REPLIES", "0")
+    agent_allow_reactions = _env_bool("AGENT_ALLOW_REACTIONS", "0")
     secretary_agent_poc_enabled = _env_bool("SECRETARY_AGENT_POC_ENABLED", "0")
     telethon_readonly_poc_enabled = _env_bool("TELETHON_READONLY_POC_ENABLED", "0")
     telethon_api_id = _env_int("TELETHON_API_ID", 0)
     telethon_api_hash = os.getenv("TELETHON_API_HASH", "").strip()
+    agent_session_encryption_key = os.getenv("AGENT_SESSION_ENCRYPTION_KEY", "").strip()
     if telethon_readonly_poc_enabled:
         if secretary_owner_user_id <= 0:
             raise RuntimeError("TELETHON_READONLY_POC_ENABLED requires SECRETARY_OWNER_USER_ID.")
@@ -137,9 +145,13 @@ def get_settings() -> Settings:
         chatgpt_ai_token=chatgpt_ai_token,
         chatgpt_agent_url=chatgpt_agent_url,
         chatgpt_agent_token=chatgpt_agent_token,
+        agent_enabled=agent_enabled,
+        agent_allow_replies=agent_allow_replies,
+        agent_allow_reactions=agent_allow_reactions,
         secretary_agent_poc_enabled=secretary_agent_poc_enabled,
         telethon_readonly_poc_enabled=telethon_readonly_poc_enabled,
         telethon_api_id=telethon_api_id,
         telethon_api_hash=telethon_api_hash,
+        agent_session_encryption_key=agent_session_encryption_key,
         groq_api_key=groq_api_key,
     )

@@ -1,9 +1,18 @@
 from __future__ import annotations
 
 import json
+import asyncio
 from urllib.parse import urlsplit
 
 import aiohttp
+
+_GLOBAL_AGENT_REQUEST_LOCK = asyncio.Lock()
+
+
+class AgentEndpointError(RuntimeError):
+    def __init__(self, message: str, *, retryable: bool = False):
+        super().__init__(message)
+        self.retryable = retryable
 
 
 class AgentClient:
@@ -21,6 +30,15 @@ class AgentClient:
             raise ValueError("Agent endpoint must use HTTPS (or loopback HTTP for local testing) and have a token.")
 
     async def respond(self, *, user_id: int, request_id: str, input_items: list[dict], tools: list[dict], reasoning_effort: str = "low") -> dict:
+        # The SIWC account is shared by the existing personal bots. Serialize
+        # every request so automatic monitoring cannot flood a manual task.
+        async with _GLOBAL_AGENT_REQUEST_LOCK:
+            return await self._respond_locked(
+                user_id=user_id, request_id=request_id, input_items=input_items,
+                tools=tools, reasoning_effort=reasoning_effort,
+            )
+
+    async def _respond_locked(self, *, user_id: int, request_id: str, input_items: list[dict], tools: list[dict], reasoning_effort: str = "low") -> dict:
         if not isinstance(user_id, int) or user_id <= 0:
             raise ValueError("A valid Telegram owner ID is required.")
         if not request_id or len(request_id) > 128:
@@ -51,7 +69,7 @@ class AgentClient:
                     raise RuntimeError("C.C.earch returned invalid JSON.") from exc
                 if response.status != 200:
                     message = str(result.get("error") or "Agent request failed.") if isinstance(result, dict) else "Agent request failed."
-                    raise RuntimeError(message[:500])
+                    raise AgentEndpointError(message[:500], retryable=response.status in {408, 500, 502, 503, 504})
                 if not isinstance(result, dict) or result.get("ok") is not True or result.get("status") != "completed":
                     raise RuntimeError("C.C.earch returned an incomplete agent response.")
                 if result.get("request_id") != request_id or not isinstance(result.get("text"), str):

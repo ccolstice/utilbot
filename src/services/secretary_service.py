@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import logging
+import os
 import random
 import re
 import threading
@@ -17,8 +18,10 @@ from typing import Any
 import aiohttp
 
 from src.config import Settings
-from src.db.database import get_connection
+from src.db.database import DATABASE_BACKEND, get_connection
 from src.services.chatgpt_ai_service import ChatGptAiService
+from src.services.agent.task_store import AgentTaskStore
+from src.services.agent.session_store import AgentSessionStore, decode_session_key
 
 logger = logging.getLogger(__name__)
 _DB_LOCK = threading.Lock()
@@ -91,6 +94,18 @@ def _graphemes(text: str) -> list[str]:
     return result
 
 
+def _truncate_telegram_text(text: str, max_units: int = 3900) -> str:
+    parts: list[str] = []
+    units = 0
+    for cluster in _graphemes(text):
+        width = _telegram_text_units(cluster)
+        if units + width > max_units:
+            break
+        parts.append(cluster)
+        units += width
+    return "".join(parts)
+
+
 class TelegramApiError(RuntimeError):
     def __init__(self, method: str, payload: dict[str, Any]):
         self.method = method
@@ -148,7 +163,15 @@ def _row_to_dict(row) -> dict[str, Any] | None:
 class SecretaryService:
     """Small raw Bot API poller for the second, Business-enabled bot token."""
 
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, agent_question_handler=None,
+                 agent_groups_handler=None, agent_group_toggle_handler=None,
+                 agent_monitor_toggle_handler=None, agent_archive_groups_handler=None,
+                 agent_group_action_modes_handler=None, agent_group_action_toggle_handler=None,
+                 agent_archive_config_handler=None, agent_archive_clear_handler=None,
+                 agent_archive_configure_handler=None, agent_archive_modes_handler=None,
+                 agent_archive_mode_set_handler=None, agent_backfill_handler=None,
+                 agent_memory_write_handler=None, agent_confirm_action_handler=None,
+                 agent_reject_action_handler=None):
         self.settings = settings
         self.token = settings.secretary_bot_token
         self.owner_id = settings.secretary_owner_user_id
@@ -168,6 +191,27 @@ class SecretaryService:
         self.recent_snapshots: OrderedDict[tuple[str, int, int], dict[str, Any]] = OrderedDict()
         self.background_tasks: set[asyncio.Task] = set()
         self.last_history_cleanup = 0.0
+        self.agent_question_handler = agent_question_handler
+        self.agent_groups_handler = agent_groups_handler
+        self.agent_group_toggle_handler = agent_group_toggle_handler
+        self.agent_monitor_toggle_handler = agent_monitor_toggle_handler
+        self.agent_group_action_modes_handler = agent_group_action_modes_handler
+        self.agent_group_action_toggle_handler = agent_group_action_toggle_handler
+        self.agent_archive_groups_handler = agent_archive_groups_handler
+        self.agent_archive_config_handler = agent_archive_config_handler
+        self.agent_archive_clear_handler = agent_archive_clear_handler
+        self.agent_archive_configure_handler = agent_archive_configure_handler
+        self.agent_archive_modes_handler = agent_archive_modes_handler
+        self.agent_archive_mode_set_handler = agent_archive_mode_set_handler
+        self.agent_backfill_handler = agent_backfill_handler
+        self.agent_memory_write_handler = agent_memory_write_handler
+        self.agent_confirm_action_handler = agent_confirm_action_handler
+        self.agent_reject_action_handler = agent_reject_action_handler
+        self.agent_waiting_for_question = False
+        self.agent_backfill_waiting_peer: int | None = None
+        self.agent_emergency_stopped = False
+        self.agent_task_worker: asyncio.Task | None = None
+        self.agent_active_task_id: str | None = None
 
     async def _api(self, method: str, data: dict[str, Any] | None = None, *, timeout: int = 40):
         if self.session is None:
@@ -184,6 +228,54 @@ class SecretaryService:
             if response.status != 200 or not payload.get("ok"):
                 raise TelegramApiError(method, payload)
             return payload.get("result")
+
+    async def send_agent_notification(self, text: str) -> None:
+        """Deliver owner-only agent notices through this existing Secretary bot."""
+        await self._api("sendMessage", {"chat_id": self.owner_id, "text": (text or "")[:3800]})
+
+    async def send_agent_action_proposal(self, proposal: dict[str, Any]) -> None:
+        action_type = proposal.get("action_type")
+        payload = proposal.get("payload") or {}
+        title = "Ответ в группу" if action_type == "reply" else "Реакция в группе"
+        draft = str(payload.get("text") if action_type == "reply" else payload.get("emoji") or "")
+        status = "Отправка разрешена только после нажатия кнопки подтверждения." if proposal.get("allowed") else (
+            "Действие сейчас отключено настройкой AGENT_ALLOW_REPLIES/AGENT_ALLOW_REACTIONS; кнопка подтверждения недоступна."
+        )
+        buttons = []
+        if proposal.get("allowed"):
+            buttons.append({"text": "Подтвердить отправку", "callback_data": f"agent:actok:{proposal['id']}"})
+        buttons.append({"text": "Отклонить", "callback_data": f"agent:actno:{proposal['id']}"})
+        await self._api("sendMessage", {
+            "chat_id": self.owner_id,
+            "text": (f"📝 Черновик: {title}\nГруппа: {proposal.get('group_title')}\n"
+                     f"Ответ на сообщение {proposal.get('message_id')}:\n"
+                     f"{str(proposal.get('source_text') or '')[:800]}\n\nЧерновик:\n{draft[:1000]}\n\n{status}"),
+            "reply_markup": {"inline_keyboard": [buttons]},
+        })
+
+    async def _save_agent_memory_command(self, chat_id: int, command_text: str) -> None:
+        value = command_text.partition(" ")[2].strip()
+        declaration, separator, content = value.partition("|")
+        fields = declaration.strip().split(maxsplit=1)
+        if not separator or not content.strip() or not fields:
+            await self._api("sendMessage", {"chat_id": chat_id,
+                "text": "Формат: /agentremember <group|user|topic|general> <ключ> | <заметка>\nПример: /agentremember general default | Проект запускается в одном сервисе UtilBot."})
+            return
+        scope_type = fields[0].lower()
+        scope_key = fields[1].strip() if len(fields) > 1 else "default"
+        if scope_type not in {"group", "user", "topic", "general"}:
+            await self._api("sendMessage", {"chat_id": chat_id, "text": "Допустимые типы: group, user, topic, general."})
+            return
+        if not self.agent_memory_write_handler:
+            await self._api("sendMessage", {"chat_id": chat_id, "text": "Запись долговременной памяти пока не подключена."})
+            return
+        try:
+            result = await self.agent_memory_write_handler(scope_type, scope_key, content.strip())
+            await self._api("sendMessage", {"chat_id": chat_id,
+                "text": f"Память сохранена ({scope_type}: {scope_key}, редакция {result['revision']})."})
+        except Exception as exc:
+            logger.warning("Secretary Agent memory write failed (%s)", type(exc).__name__)
+            await self._api("sendMessage", {"chat_id": chat_id, "text": f"Не удалось сохранить память ({type(exc).__name__})."})
 
     async def _db(self, callable_):
         return await asyncio.to_thread(_db, callable_)
@@ -550,7 +642,9 @@ class SecretaryService:
             "/deleted — архив удалённых сообщений по авторам\n"
             "/edited — архив изменений по авторам\n"
             "/failures — очередь ошибок\n"
+            "/agent — личные задачи Secretary Agent\n"
             "/chats — выбрать чат заново", [
+                [{"text": "🤖 Агент", "callback_data": "agent:menu"}],
                 [{"text": "🧾 Ошибки", "callback_data": "fail:list"}],
                 [{"text": "🏠 Меню", "callback_data": "hist:menu"}],
             ])
@@ -558,10 +652,162 @@ class SecretaryService:
     async def _send_dm_menu(self, chat_id: int, message_id: int | None = None):
         await self._render_control_panel(chat_id,
             "Секретарь. Архив сообщений разложен по авторам; выбранный чат используется для команд.", [
+                [{"text": "🤖 Агент", "callback_data": "agent:menu"}],
                 [{"text": "🗂 Архив", "callback_data": "hist:root"}],
                 [{"text": "💬 Выбрать чат", "callback_data": "hist:chats"}],
                 [{"text": "❔ Команды", "callback_data": "hist:help"}],
             ], message_id)
+
+    def _agent_preflight_message(self) -> str | None:
+        if self.agent_emergency_stopped:
+            return "Аварийная остановка включена. Очереди и мониторинг агента приостановлены. Нажми «Возобновить агента», чтобы продолжить."
+        if not self.settings.agent_enabled:
+            return "Агент пока выключен. Его функции не выполняются."
+        if not self.settings.telethon_readonly_poc_enabled:
+            return "Доступ к Telegram-группам ещё не включён в конфигурации сервиса."
+        if DATABASE_BACKEND != "turso" or not self.settings.agent_session_encryption_key:
+            return "Для постоянной сессии аккаунта нужны Turso и AGENT_SESSION_ENCRYPTION_KEY."
+        if not os.getenv("TURSO_DATABASE_URL", "").strip() or not os.getenv("TURSO_AUTH_TOKEN", "").strip():
+            return "Не заданы TURSO_DATABASE_URL и TURSO_AUTH_TOKEN."
+        try:
+            decode_session_key(self.settings.agent_session_encryption_key)
+        except RuntimeError as exc:
+            return str(exc)
+        if not self.settings.chatgpt_agent_url or not self.settings.chatgpt_agent_token:
+            return "SIWC endpoint агента ещё не настроен."
+        if self.agent_question_handler is None:
+            return "Ядро агента ещё не подключено к этому Secretary."
+        return None
+
+    async def _agent_menu(self, chat_id: int, message_id: int | None = None):
+        preflight = self._agent_preflight_message()
+        if preflight:
+            status = preflight
+            rows = [[{"text": "🏠 Меню", "callback_data": "hist:menu"}]]
+        else:
+            archive = None
+            if self.agent_archive_config_handler:
+                try:
+                    archive = await self.agent_archive_config_handler()
+                except Exception as exc:
+                    logger.warning("Secretary Agent archive status failed (%s)", type(exc).__name__)
+            archive_status = f"Архив: {archive['archive_title']}" if archive else "Архив: не подключён"
+            digest_enabled = await asyncio.to_thread(AgentSessionStore.scheduled_summaries_enabled)
+            status = ("Личные задачи доступны. Мониторинг, автоанализ, память, ответы, реакции и архив настраиваются отдельно для каждой группы. "
+                      f"Автосводки: {'вкл' if digest_enabled else 'выкл'}.\n"
+                      f"Автоматические режимы изначально выключены; ответы и реакции дополнительно закрыты глобальными Render-флагами.\n{archive_status}")
+            rows = [
+                [{"text": "📝 Новая задача", "callback_data": "agent:new"}],
+                [{"text": "👥 Выбранные группы", "callback_data": "agent:groups"}],
+                [{"text": "📋 Задачи", "callback_data": "agent:tasks"}],
+                [{"text": f"🗓 Автосводки: {'выкл' if digest_enabled else 'вкл'}",
+                  "callback_data": "agent:digest_toggle"}],
+                [{"text": "📚 Архив", "callback_data": "agent:archive"}],
+                [{"text": "🧠 Память и действия", "callback_data": "agent:memory"}],
+                [{"text": "🏠 Меню", "callback_data": "hist:menu"}],
+            ]
+        stop_label = "▶️ Возобновить агента" if self.agent_emergency_stopped else "🛑 Аварийно остановить агента"
+        rows.append([{"text": stop_label, "callback_data": "agent:stop"}])
+        await self._render_control_panel(chat_id, f"🤖 Secretary Agent\n\n{status}", rows, message_id)
+
+    async def _run_agent_question(self, chat_id: int, question: str, source_message_id: int):
+        question = question.strip()
+        if not question or len(question) > 3000:
+            await self._api("sendMessage", {"chat_id": chat_id, "text": "Вопрос должен содержать от 1 до 3000 символов."})
+            return
+        preflight = self._agent_preflight_message()
+        if preflight:
+            await self._api("sendMessage", {"chat_id": chat_id, "text": preflight})
+            return
+        try:
+            existing_id = await self._db(lambda conn: AgentTaskStore.find_by_source_message(
+                conn, self.owner_id, source_message_id,
+            ))
+            if existing_id:
+                return
+            progress = await self._api("sendMessage", {"chat_id": chat_id, "text": "Задача создана. Получаю историю выбранных групп…"})
+            task_id = await self._db(lambda conn: AgentTaskStore.enqueue_manual_question(
+                conn, self.owner_id, source_message_id, question, chat_id, int(progress["message_id"]),
+            ))
+            await self._api("editMessageReplyMarkup", {
+                "chat_id": chat_id,
+                "message_id": int(progress["message_id"]),
+                "reply_markup": {"inline_keyboard": [[{"text": "Отменить", "callback_data": f"agent:cancel:{task_id}"}]]},
+            })
+        except Exception as exc:
+            logger.warning("Secretary Agent task failed (%s)", type(exc).__name__)
+            await self._api("sendMessage", {"chat_id": chat_id,
+                "text": "Не удалось поставить задачу в очередь. Возможно, уже есть 10 незавершённых задач."})
+
+    async def _agent_task_worker_loop(self):
+        while True:
+            try:
+                if self._agent_preflight_message():
+                    await asyncio.sleep(5)
+                    continue
+                task = await self._db(AgentTaskStore.claim_next)
+                if not task:
+                    await asyncio.sleep(2)
+                    continue
+                task_id = str(task["id"])
+                lease_token = str(task["lease_token"])
+                self.agent_active_task_id = task_id
+                try:
+                    metadata = task.get("metadata") or {}
+                    if task.get("task_type") == "archive_backfill":
+                        if self.agent_backfill_handler is None:
+                            raise RuntimeError("Archive history loader is not connected.")
+                        counts = await self.agent_backfill_handler(
+                            int(task["scope_peer_id"]), int(metadata["days"]), int(metadata["limit"]), task_id,
+                        )
+                        answer = (f"Загрузка истории закончена: просмотрено {counts['total']}, "
+                                  f"сохранено {counts['copied']}, пропущено {counts['skipped']}, "
+                                  f"неопределённых отправок {counts['uncertain']}, недоступно {counts['missing']}. "
+                                  "Массовый AI-анализ не запускался.")
+                    else:
+                        question = str(metadata.get("question") or "")
+                        answer = await self.agent_question_handler(question, task_id=task_id)
+                    completed = await self._db(lambda conn: AgentTaskStore.complete(conn, task_id, lease_token))
+                    if completed:
+                        await self._api("editMessageText", {
+                            "chat_id": int(task["result_chat_id"]),
+                            "message_id": int(task["result_message_id"]),
+                            "text": _truncate_telegram_text(answer),
+                            "reply_markup": {"inline_keyboard": [[{"text": "🤖 Ещё задача", "callback_data": "agent:new"},
+                                                                    {"text": "🏠 Агент", "callback_data": "agent:menu"}]]},
+                        })
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    retry_allowed = isinstance(exc, (aiohttp.ClientError, asyncio.TimeoutError)) or bool(
+                        getattr(exc, "retryable", False)
+                    )
+                    failed = await self._db(lambda conn: AgentTaskStore.retry_or_fail(
+                        conn, task_id, lease_token, int(task["attempts"]), type(exc).__name__,
+                        retry_allowed=retry_allowed,
+                    ))
+                    if failed:
+                        retrying = retry_allowed and int(task["attempts"]) < AgentTaskStore.MAX_ATTEMPTS
+                        if retrying:
+                            status = "Временная ошибка. Повторю задачу автоматически."
+                        elif type(exc).__name__ in {"AgentSessionOwnerMismatch", "AgentSessionStorageNotConfigured", "AgentSessionDecryptionError"}:
+                            status = str(exc)[:700]
+                        else:
+                            status = f"Не удалось выполнить задачу ({type(exc).__name__})."
+                        with suppress(Exception):
+                            await self._api("editMessageText", {
+                                "chat_id": int(task["result_chat_id"]),
+                                "message_id": int(task["result_message_id"]),
+                                "text": status,
+                                "reply_markup": {"inline_keyboard": [[{"text": "Отменить", "callback_data": f"agent:cancel:{task_id}"}]]},
+                            })
+                finally:
+                    self.agent_active_task_id = None
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Secretary Agent task worker iteration failed")
+                await asyncio.sleep(3)
 
     @staticmethod
     def _sender_name(sender: dict[str, Any]) -> str:
@@ -984,6 +1230,355 @@ class SecretaryService:
         if int(sender.get("id") or 0) != self.owner_id:
             await self._api("answerCallbackQuery", {"callback_query_id": query.get("id"), "text": "Нет доступа", "show_alert": True})
             return
+        if callback_data.startswith("agent:"):
+            parts = callback_data.split(":")
+            await self._api("answerCallbackQuery", {"callback_query_id": query.get("id")})
+            chat_id = int((message.get("chat") or {}).get("id") or self.owner_id)
+            message_id = int(message.get("message_id") or 0) or None
+            if len(parts) == 3 and parts[1] in {"actok", "actno"}:
+                action_id = parts[2]
+                if chat_id != self.owner_id:
+                    await self._api("answerCallbackQuery", {"callback_query_id": query.get("id"),
+                                                              "text": "Нет доступа", "show_alert": True})
+                    return
+                try:
+                    if parts[1] == "actno":
+                        status = await self.agent_reject_action_handler(action_id) if self.agent_reject_action_handler else "unavailable"
+                        text = "Действие отклонено." if status == "rejected" else f"Действие не выполнено: {status}."
+                    else:
+                        result = await self.agent_confirm_action_handler(action_id) if self.agent_confirm_action_handler else {"status": "unavailable"}
+                        status = result.get("status")
+                        text = {
+                            "sent": "✅ Подтверждённое действие выполнено.",
+                            "already_sent": "Это действие уже было выполнено ранее; повтор не отправлялся.",
+                            "uncertain": "⚠️ Результат отправки неопределён. Автоматический повтор не выполнялся.",
+                            "expired": "Срок подтверждения истёк.",
+                            "not_found": "Черновик не найден.",
+                        }.get(status, f"Действие не выполнено: {status}.")
+                    await self._api("editMessageText", {"chat_id": chat_id, "message_id": message_id,
+                        "text": (str(message.get("text") or "")[:1800] + "\n\n" + text)[:3900],
+                        "reply_markup": {"inline_keyboard": []}})
+                except Exception as exc:
+                    logger.warning("Secretary Agent action confirmation failed (%s)", type(exc).__name__)
+                    with suppress(Exception):
+                        await self._api("editMessageText", {"chat_id": chat_id, "message_id": message_id,
+                            "text": (str(message.get("text") or "")[:1800] +
+                                     "\n\nДействие не выполнено: выключено политикой или Telegram отклонил запрос.")[:3900],
+                            "reply_markup": {"inline_keyboard": []}})
+                return
+            action = parts[1] if len(parts) >= 2 else ""
+            if action == "stop":
+                try:
+                    stopped = not self.agent_emergency_stopped
+                    self.agent_emergency_stopped = await asyncio.to_thread(AgentSessionStore.set_emergency_stop, stopped)
+                    await self._agent_menu(chat_id, message_id)
+                except Exception as exc:
+                    logger.warning("Secretary Agent emergency stop update failed (%s)", type(exc).__name__)
+                    await self._render_control_panel(chat_id, "Не удалось изменить аварийную остановку.",
+                        [[{"text": "🤖 Агент", "callback_data": "agent:menu"}]], message_id)
+                return
+            if action == "menu":
+                self.agent_waiting_for_question = False
+                await self._agent_menu(chat_id, message_id)
+            elif action == "new":
+                if self._agent_preflight_message():
+                    await self._agent_menu(chat_id, message_id)
+                else:
+                    self.agent_waiting_for_question = True
+                    await self._render_control_panel(chat_id,
+                        "Отправь обычным сообщением вопрос по выбранным группам.\n\nНапример: «Что вчера обсуждали про релиз?»",
+                        [[{"text": "Отмена", "callback_data": "agent:cancel"}]], message_id)
+            elif action == "digest_toggle":
+                if self._agent_preflight_message():
+                    await self._agent_menu(chat_id, message_id)
+                else:
+                    enabled = not await asyncio.to_thread(AgentSessionStore.scheduled_summaries_enabled)
+                    if enabled and self.agent_archive_config_handler and not await self.agent_archive_config_handler():
+                        await self._render_control_panel(chat_id,
+                            "Сначала подключи приватную группу в разделе «Архив».",
+                            [[{"text": "📚 Архив", "callback_data": "agent:archive"},
+                              {"text": "⬅️ Агент", "callback_data": "agent:menu"}]], message_id)
+                        return
+                    await asyncio.to_thread(AgentSessionStore.set_scheduled_summaries_enabled, enabled)
+                    await self._agent_menu(chat_id, message_id)
+            elif action == "tasks":
+                tasks = await self._db(lambda conn: AgentTaskStore.list_recent(conn, self.owner_id, 12))
+                labels = {"manual_question": "вопрос", "archive_backfill": "загрузка истории"}
+                states = {"queued": "в очереди", "processing": "выполняется", "completed": "готово",
+                          "failed": "ошибка", "cancelled": "отменена"}
+                lines = ["📋 Последние задачи агента", ""]
+                rows = []
+                for index, task in enumerate(tasks, start=1):
+                    metadata = task.get("metadata") or {}
+                    detail = str(metadata.get("question") or "")
+                    if not detail and task.get("task_type") == "archive_backfill":
+                        detail = f"Группа {task.get('scope_peer_id')}, {metadata.get('days', '?')} дн., до {metadata.get('limit', '?')} сообщений"
+                    lines.append(f"{index}. {labels.get(task['task_type'], 'задача')} — {states.get(task['status'], task['status'])}; попыток {task['attempts']}/{AgentTaskStore.MAX_ATTEMPTS}")
+                    if detail:
+                        detail = " ".join(detail.split())
+                        lines.append(f"   {detail[:110]}")
+                    if task.get("last_error"):
+                        lines.append(f"   Ошибка: {str(task['last_error'])[:70]}")
+                    task_id = str(task["id"])
+                    if task["status"] in {"queued", "processing"}:
+                        rows.append([{"text": f"Отменить #{index}", "callback_data": f"agent:cancel:{task_id}"}])
+                    elif task["status"] == "failed":
+                        rows.append([{"text": f"Повторить #{index}", "callback_data": f"agent:retry:{task_id}"}])
+                if not tasks:
+                    lines.append("Пока задач нет.")
+                rows.append([{"text": "↻ Обновить", "callback_data": "agent:tasks"},
+                             {"text": "⬅️ Агент", "callback_data": "agent:menu"}])
+                await self._render_control_panel(chat_id, "\n".join(lines)[:3800], rows, message_id)
+            elif action == "retry" and len(parts) == 3:
+                retried = await self._db(lambda conn: AgentTaskStore.retry_failed(conn, parts[2], self.owner_id))
+                await self._render_control_panel(chat_id,
+                    "Задача возвращена в очередь." if retried else "Эту задачу уже нельзя повторить.",
+                    [[{"text": "📋 Задачи", "callback_data": "agent:tasks"},
+                      {"text": "🤖 Агент", "callback_data": "agent:menu"}]], message_id)
+            elif action in {"groups", "group", "monitor", "auto_analysis", "auto_memory", "auto_reply", "auto_reactions", "archive_mode", "backfill", "backfill_custom", "backfill_days", "backfill_run", "archive", "archive_set", "archive_clear", "memory"} and self._agent_preflight_message():
+                await self._agent_menu(chat_id, message_id)
+            elif action == "groups" and self.agent_groups_handler:
+                self.agent_backfill_waiting_peer = None
+                try:
+                    groups = await self.agent_groups_handler()
+                except Exception as exc:
+                    logger.warning("Secretary Agent group list failed (%s)", type(exc).__name__)
+                    await self._render_control_panel(chat_id, "Не удалось загрузить список групп. Проверь подключение Telegram-аккаунта.",
+                        [[{"text": "⬅️ Агент", "callback_data": "agent:menu"}]], message_id)
+                else:
+                    archive_modes = await self.agent_archive_modes_handler() if self.agent_archive_modes_handler else {}
+                    action_modes = await self.agent_group_action_modes_handler() if self.agent_group_action_modes_handler else {}
+                    archive_config = await self.agent_archive_config_handler() if self.agent_archive_config_handler else None
+                    rows = []
+                    for chat_id_value, title, selected, monitoring in groups[:30]:
+                        rows.append([{"text": f"{'✅' if selected else '▫️'} {title[:44]}",
+                                      "callback_data": f"agent:group:{chat_id_value}"}])
+                        if selected:
+                            rows.append([{"text": f"👁 Мониторинг: {'вкл' if monitoring else 'выкл'}",
+                                          "callback_data": f"agent:monitor:{chat_id_value}"}])
+                            modes = action_modes.get(int(chat_id_value), {})
+                            rows.append([{"text": f"🧠 Автоанализ: {'вкл' if modes.get('auto_analysis') else 'выкл'}",
+                                          "callback_data": f"agent:auto_analysis:{chat_id_value}"}])
+                            rows.append([{"text": f"📚 Обновлять память: {'вкл' if modes.get('auto_memory') else 'выкл'}",
+                                          "callback_data": f"agent:auto_memory:{chat_id_value}"}])
+                            rows.append([{"text": f"💬 Автоответ: {'вкл' if modes.get('auto_reply') else 'выкл'}",
+                                          "callback_data": f"agent:auto_reply:{chat_id_value}"},
+                                         {"text": f"💩💊💀🤮 Реакции на каждое сообщение: {'вкл' if modes.get('auto_reactions') else 'выкл'}",
+                                          "callback_data": f"agent:auto_reactions:{chat_id_value}"}])
+                            mode = archive_modes.get(int(chat_id_value), "none")
+                            mode_label = {"none": "выкл", "important": "важное", "all": "всё"}.get(mode, "выкл")
+                            rows.append([{"text": f"📚 Архив: {mode_label}",
+                                          "callback_data": f"agent:archive_mode:{chat_id_value}"}])
+                            if archive_config:
+                                rows.append([{"text": "⏳ Загрузить историю",
+                                              "callback_data": f"agent:backfill:{chat_id_value}"}])
+                    rows.append([{"text": "⬅️ Агент", "callback_data": "agent:menu"}])
+                    body = "Выбери группы, к которым агенту разрешено обращаться в ручных задачах.\n" \
+                           "Для самостоятельных ответов и реакций включи мониторинг, затем отдельные переключатели группы. Автоответы ограничены частотой; на каждое новое сообщение ставится одна реакция из пула 💩 💊 💀 🤮. Начальная загрузка архива не включает эти режимы."
+                    await self._render_control_panel(chat_id, body, rows, message_id)
+            elif action == "group" and len(parts) == 3 and self.agent_group_toggle_handler:
+                try:
+                    await self.agent_group_toggle_handler(int(parts[2]))
+                    groups = await self.agent_groups_handler()
+                    archive_modes = await self.agent_archive_modes_handler() if self.agent_archive_modes_handler else {}
+                    action_modes = await self.agent_group_action_modes_handler() if self.agent_group_action_modes_handler else {}
+                    archive_config = await self.agent_archive_config_handler() if self.agent_archive_config_handler else None
+                    rows = []
+                    for chat_id_value, title, selected, monitoring in groups[:30]:
+                        rows.append([{"text": f"{'✅' if selected else '▫️'} {title[:44]}",
+                                      "callback_data": f"agent:group:{chat_id_value}"}])
+                        if selected:
+                            rows.append([{"text": f"👁 Мониторинг: {'вкл' if monitoring else 'выкл'}",
+                                          "callback_data": f"agent:monitor:{chat_id_value}"}])
+                            modes = action_modes.get(int(chat_id_value), {})
+                            rows.append([{"text": f"🧠 Автоанализ: {'вкл' if modes.get('auto_analysis') else 'выкл'}",
+                                          "callback_data": f"agent:auto_analysis:{chat_id_value}"}])
+                            rows.append([{"text": f"📚 Обновлять память: {'вкл' if modes.get('auto_memory') else 'выкл'}",
+                                          "callback_data": f"agent:auto_memory:{chat_id_value}"}])
+                            rows.append([{"text": f"💬 Автоответ: {'вкл' if modes.get('auto_reply') else 'выкл'}",
+                                          "callback_data": f"agent:auto_reply:{chat_id_value}"},
+                                         {"text": f"💩💊💀🤮 Реакции на каждое сообщение: {'вкл' if modes.get('auto_reactions') else 'выкл'}",
+                                          "callback_data": f"agent:auto_reactions:{chat_id_value}"}])
+                            mode = archive_modes.get(int(chat_id_value), "none")
+                            mode_label = {"none": "выкл", "important": "важное", "all": "всё"}.get(mode, "выкл")
+                            rows.append([{"text": f"📚 Архив: {mode_label}",
+                                          "callback_data": f"agent:archive_mode:{chat_id_value}"}])
+                            if archive_config:
+                                rows.append([{"text": "⏳ Загрузить историю",
+                                              "callback_data": f"agent:backfill:{chat_id_value}"}])
+                    rows.append([{"text": "⬅️ Агент", "callback_data": "agent:menu"}])
+                    await self._render_control_panel(chat_id,
+                        "Выбор группы изменён; фоновые режимы отдельно. Загрузка истории вручную не включает AI-анализ.", rows, message_id)
+                except Exception as exc:
+                    logger.warning("Secretary Agent group selection failed (%s)", type(exc).__name__)
+                    await self._render_control_panel(chat_id, "Не удалось изменить список. Обнови меню агента.",
+                        [[{"text": "👥 Повторить", "callback_data": "agent:groups"}]], message_id)
+            elif action == "monitor" and len(parts) == 3 and self.agent_monitor_toggle_handler:
+                try:
+                    enabled = await self.agent_monitor_toggle_handler(int(parts[2]))
+                    await self._render_control_panel(chat_id,
+                        f"Мониторинг {'включён' if enabled else 'выключен'}. Сохраняются только ID и метаданные новых сообщений.",
+                        [[{"text": "👥 Группы", "callback_data": "agent:groups"}],
+                         [{"text": "⬅️ Агент", "callback_data": "agent:menu"}]], message_id)
+                except Exception as exc:
+                    logger.warning("Secretary Agent monitor toggle failed (%s)", type(exc).__name__)
+                    await self._render_control_panel(chat_id, "Не удалось изменить настройку мониторинга.",
+                        [[{"text": "👥 Повторить", "callback_data": "agent:groups"}]], message_id)
+            elif action in {"auto_analysis", "auto_memory", "auto_reply", "auto_reactions"} and len(parts) == 3 and self.agent_group_action_toggle_handler:
+                try:
+                    enabled = await self.agent_group_action_toggle_handler(
+                        int(parts[2]), {"auto_analysis": "analysis", "auto_memory": "memory", "auto_reply": "reply",
+                                        "auto_reactions": "reactions"}[action],
+                    )
+                    title = {"auto_analysis": "Автоматический анализ", "auto_reply": "Автоответы",
+                             "auto_reactions": "Реакции на каждое новое сообщение",
+                             "auto_memory": "Автоматическое обновление памяти"}[action]
+                    extra = {
+                        "auto_analysis": " Сообщения анализируются пакетами через SIWC; лимит агента действует отдельно от лимитов ChatGPT.",
+                        "auto_memory": " Память обновляется из подтверждённых сообщениями фактов группы; максимум одна новая запись на группу в сутки. Записи хранятся в Telegram-архиве с ID источников.",
+                        "auto_reply": " Бот сам решает, когда ответ уместен; не более 5 ответов в сутки и минимум 10 минут между ними.",
+                        "auto_reactions": " На каждое новое сообщение после включения ставится одна реакция из пула 💩 💊 💀 🤮; старые сообщения не обрабатываются.",
+                    }[action]
+                    await self._render_control_panel(chat_id,
+                        f"{title} {'включены' if enabled else 'выключены'} для этой группы.{extra}",
+                        [[{"text": "👥 Группы", "callback_data": "agent:groups"},
+                          {"text": "⬅️ Агент", "callback_data": "agent:menu"}]], message_id)
+                except Exception as exc:
+                    logger.warning("Secretary Agent group action toggle failed (%s)", type(exc).__name__)
+                    await self._render_control_panel(chat_id, f"Не удалось включить режим: {str(exc)[:300]}",
+                        [[{"text": "👥 Повторить", "callback_data": "agent:groups"}]], message_id)
+            elif action == "archive_mode" and len(parts) == 3 and self.agent_archive_mode_set_handler:
+                try:
+                    modes = await self.agent_archive_modes_handler() if self.agent_archive_modes_handler else {}
+                    current = modes.get(int(parts[2]), "none")
+                    next_mode = {"none": "important", "important": "all", "all": "none"}.get(current, "important")
+                    await self.agent_archive_mode_set_handler(int(parts[2]), next_mode)
+                    label = {"important": "только полезные (классификация ИИ)",
+                             "all": "все новые сообщения", "none": "выключен"}[next_mode]
+                    await self._render_control_panel(chat_id,
+                        f"Режим архивации: {label}. Для новых сообщений включи мониторинг группы и настрой приватный архив. Защищённое содержимое не копируется.",
+                        [[{"text": "👥 Группы", "callback_data": "agent:groups"}],
+                         [{"text": "⬅️ Агент", "callback_data": "agent:menu"}]], message_id)
+                except Exception as exc:
+                    logger.warning("Secretary Agent archive mode update failed (%s)", type(exc).__name__)
+                    await self._render_control_panel(chat_id, "Не удалось изменить режим архива.",
+                        [[{"text": "👥 Повторить", "callback_data": "agent:groups"}]], message_id)
+            elif action == "backfill" and len(parts) == 3:
+                peer_id = int(parts[2])
+                rows = [
+                    [{"text": "24 часа", "callback_data": f"agent:backfill_days:{peer_id}:1"}],
+                    [{"text": "7 дней", "callback_data": f"agent:backfill_days:{peer_id}:7"}],
+                    [{"text": "30 дней", "callback_data": f"agent:backfill_days:{peer_id}:30"}],
+                    [{"text": "Другой период", "callback_data": f"agent:backfill_custom:{peer_id}"}],
+                    [{"text": "Отмена", "callback_data": "agent:groups"}],
+                ]
+                await self._render_control_panel(chat_id,
+                    "Выбери период. Загрузка только сохраняет найденные сообщения в Telegram-архив; AI-анализ истории не запускается.",
+                    rows, message_id)
+            elif action == "backfill_custom" and len(parts) == 3:
+                self.agent_backfill_waiting_peer = int(parts[2])
+                await self._render_control_panel(chat_id,
+                    "Отправь число дней от 1 до 30. После этого выберешь лимит сообщений.",
+                    [[{"text": "Отмена", "callback_data": "agent:groups"}]], message_id)
+            elif action == "backfill_days" and len(parts) == 4:
+                peer_id, days = int(parts[2]), int(parts[3])
+                if not 1 <= days <= 30:
+                    raise ValueError("Invalid archive period.")
+                rows = [[{"text": f"До {limit} сообщений", "callback_data": f"agent:backfill_run:{peer_id}:{days}:{limit}"}]
+                        for limit in (100, 500, 1000, 3000)]
+                rows.append([{"text": "⬅️ Период", "callback_data": f"agent:backfill:{peer_id}"}])
+                await self._render_control_panel(chat_id,
+                    f"Период: {days} дн. Выбери максимальное число сообщений. Работа выполняется последовательно.",
+                    rows, message_id)
+            elif action == "backfill_run" and len(parts) == 5:
+                progress = None
+                try:
+                    peer_id, days, limit = int(parts[2]), int(parts[3]), int(parts[4])
+                    if not 1 <= days <= 30 or limit not in {100, 500, 1000, 3000}:
+                        raise ValueError("Invalid archive backfill settings.")
+                    progress = await self._api("sendMessage", {
+                        "chat_id": chat_id,
+                        "text": f"Добавил загрузку истории: до {limit} сообщений за {days} дн. AI-анализ не запускаю.",
+                    })
+                    task_id = await self._db(lambda conn: AgentTaskStore.enqueue_archive_backfill(
+                        conn, self.owner_id, peer_id, days, limit, chat_id, int(progress["message_id"]),
+                    ))
+                    await self._api("editMessageReplyMarkup", {
+                        "chat_id": chat_id, "message_id": int(progress["message_id"]),
+                        "reply_markup": {"inline_keyboard": [[{"text": "Отменить", "callback_data": f"agent:cancel:{task_id}"}]]},
+                    })
+                except Exception as exc:
+                    logger.warning("Secretary Agent backfill enqueue failed (%s)", type(exc).__name__)
+                    if progress:
+                        with suppress(Exception):
+                            await self._api("editMessageText", {
+                                "chat_id": chat_id, "message_id": int(progress["message_id"]),
+                                "text": "Не удалось поставить загрузку истории в очередь.",
+                            })
+                    else:
+                        await self._render_control_panel(chat_id, "Не удалось поставить загрузку истории в очередь.",
+                            [[{"text": "👥 Группы", "callback_data": "agent:groups"}]], message_id)
+            elif action == "archive" and self.agent_archive_groups_handler:
+                try:
+                    candidates = await self.agent_archive_groups_handler()
+                    config = await self.agent_archive_config_handler() if self.agent_archive_config_handler else None
+                    rows = [[{"text": f"📚 {title[:44]}", "callback_data": f"agent:archive_set:{peer_id}"}]
+                            for peer_id, title in candidates[:30]]
+                    if config:
+                        rows.append([{"text": "Отключить архив", "callback_data": "agent:archive_clear"}])
+                    rows.append([{"text": "⬅️ Агент", "callback_data": "agent:menu"}])
+                    body = "Выбери приватную группу для архива. Я отправлю туда одно проверочное сообщение и сохраню ID группы."
+                    if config:
+                        body += f"\n\nСейчас подключён: {config['archive_title']}"
+                    await self._render_control_panel(chat_id, body, rows, message_id)
+                except Exception as exc:
+                    logger.warning("Secretary Agent archive candidates failed (%s)", type(exc).__name__)
+                    await self._render_control_panel(chat_id, "Не удалось получить группы для архива.",
+                        [[{"text": "⬅️ Агент", "callback_data": "agent:menu"}]], message_id)
+            elif action == "memory":
+                await self._render_control_panel(chat_id,
+                    "Добавить долговременную заметку:\n/agentremember <group|user|topic|general> <ключ> | <текст>\n\nНастроить важные тебе темы:\n/agentinterests <список тем>\n\nПример:\n/agentremember general default | Проект развёрнут в одном сервисе UtilBot.\n/agentinterests SIWC, Telegram, UtilBot\n\nРучные ответы и реакции требуют подтверждения владельца. Автоматические ответы и реакции включаются отдельно в настройках выбранной группы; обновление памяти хранится в приватном архиве.",
+                    [[{"text": "⬅️ Агент", "callback_data": "agent:menu"}]], message_id)
+            elif action == "archive_set" and len(parts) == 3 and self.agent_archive_configure_handler:
+                try:
+                    config = await self.agent_archive_configure_handler(int(parts[2]))
+                    await self._render_control_panel(chat_id,
+                        f"✅ Архив подключён: {config['title']}\nВ выбранную группу отправлено проверочное сообщение. Автоматическое архивирование пока выключено.",
+                        [[{"text": "🤖 Агент", "callback_data": "agent:menu"}]], message_id)
+                except Exception as exc:
+                    logger.warning("Secretary Agent archive configure failed (%s)", type(exc).__name__)
+                    await self._render_control_panel(chat_id,
+                        "Не удалось подключить архив. Убедись, что Telegram-аккаунт состоит в этой группе и может отправлять сообщения.",
+                        [[{"text": "📚 Выбрать другую группу", "callback_data": "agent:archive"}]], message_id)
+            elif action == "archive_clear" and self.agent_archive_clear_handler:
+                try:
+                    await self.agent_archive_clear_handler()
+                    await self._render_control_panel(chat_id,
+                        "Архив отключён; режимы автосохранения и обновления памяти тоже выключены. Уже отправленные в Telegram записи не удалены.",
+                        [[{"text": "🤖 Агент", "callback_data": "agent:menu"}]], message_id)
+                except Exception as exc:
+                    logger.warning("Secretary Agent archive clear failed (%s)", type(exc).__name__)
+                    await self._render_control_panel(chat_id, "Не удалось отключить архив.",
+                        [[{"text": "🤖 Агент", "callback_data": "agent:menu"}]], message_id)
+            elif action == "cancel":
+                self.agent_waiting_for_question = False
+                if len(parts) == 3 and message_id:
+                    task_id = parts[2]
+                    cancelled = await self._db(lambda conn: AgentTaskStore.cancel(conn, task_id, self.owner_id))
+                    if cancelled:
+                        await self._api("editMessageText", {
+                            "chat_id": chat_id, "message_id": message_id,
+                            "text": "Задача отменена. Если запрос уже отправлен, он завершится в фоне, но ответ будет отброшен.",
+                            "reply_markup": {"inline_keyboard": [[{"text": "🤖 Агент", "callback_data": "agent:menu"}]]},
+                        })
+                    else:
+                        await self._agent_menu(chat_id, message_id)
+                else:
+                    await self._agent_menu(chat_id, message_id)
+            else:
+                await self._render_control_panel(chat_id, "Кнопка устарела.",
+                    [[{"text": "🤖 Агент", "callback_data": "agent:menu"}]], message_id)
+            return
         if callback_data.startswith("hist:"):
             parts = callback_data.split(":")
             await self._api("answerCallbackQuery", {"callback_query_id": query.get("id")})
@@ -1077,7 +1672,61 @@ class SecretaryService:
             with suppress(Exception):
                 await self._api("deleteMessage", {"chat_id": chat_id, "message_id": int(message["message_id"])})
         if command == "/start":
+            self.agent_waiting_for_question = False
+            self.agent_backfill_waiting_peer = None
             await self._send_dm_menu(chat_id)
+            return
+        if command in {"/agent", "🤖 агент"}:
+            self.agent_waiting_for_question = False
+            self.agent_backfill_waiting_peer = None
+            await self._agent_menu(chat_id)
+            return
+        if command == "/agentremember":
+            self.agent_waiting_for_question = False
+            self.agent_backfill_waiting_peer = None
+            await self._save_agent_memory_command(chat_id, text)
+            return
+        if command == "/agentinterests":
+            value = text.partition(" ")[2].strip()
+            try:
+                interests = await asyncio.to_thread(AgentSessionStore.set_owner_interests, value)
+                message_text = (f"Темы интересов сохранены: {interests}" if interests
+                                else "Список тем интересов очищен.")
+            except Exception as exc:
+                logger.warning("Secretary Agent interests update failed (%s)", type(exc).__name__)
+                message_text = "Не удалось сохранить темы интересов."
+            await self._api("sendMessage", {"chat_id": chat_id, "text": message_text})
+            return
+        if command in {"/agentask"}:
+            self.agent_backfill_waiting_peer = None
+            question = text.partition(" ")[2].strip()
+            if question:
+                self.agent_waiting_for_question = False
+                await self._run_agent_question(chat_id, question, int(message.get("message_id") or 0))
+            else:
+                await self._agent_menu(chat_id)
+            return
+        if self.agent_backfill_waiting_peer is not None and not text.startswith("/"):
+            try:
+                days = int(text)
+            except ValueError:
+                days = 0
+            if not 1 <= days <= 30:
+                await self._api("sendMessage", {"chat_id": chat_id, "text": "Введи целое число от 1 до 30 или нажми «Отмена»."})
+            else:
+                peer_id = self.agent_backfill_waiting_peer
+                self.agent_backfill_waiting_peer = None
+                rows = [[{"text": f"До {limit} сообщений", "callback_data": f"agent:backfill_run:{peer_id}:{days}:{limit}"}]
+                        for limit in (100, 500, 1000, 3000)]
+                await self._api("sendMessage", {
+                    "chat_id": chat_id,
+                    "text": f"Период: {days} дн. Выбери максимальное число сообщений. AI-анализ истории не запускается.",
+                    "reply_markup": {"inline_keyboard": rows},
+                })
+            return
+        if self.agent_waiting_for_question and not text.startswith("/"):
+            self.agent_waiting_for_question = False
+            await self._run_agent_question(chat_id, text, int(message.get("message_id") or 0))
             return
         if command in {"/chats", "💬 выбрать чат"}:
             await self._show_chats(chat_id)
@@ -1095,6 +1744,7 @@ class SecretaryService:
             await self._send_dm_help(chat_id)
             return
         if command in {"/cancel"}:
+            self.agent_waiting_for_question = False
             await self._db(lambda conn: conn.execute("DELETE FROM secretary_sessions WHERE owner_id=?", (self.owner_id,)))
             await self._render_control_panel(chat_id, "Выбор чата сброшен.", [
                 [{"text": "💬 Выбрать чат", "callback_data": "hist:chats"}],
@@ -1670,6 +2320,9 @@ class SecretaryService:
         for method, data in [
             ("setMyCommands", {"commands": [
                 {"command": "start", "description": "Открыть секретаря"},
+                {"command": "agent", "description": "Secretary Agent"},
+                {"command": "agentremember", "description": "Сохранить заметку в памяти агента"},
+                {"command": "agentinterests", "description": "Настроить интересы агента"},
                 {"command": "chats", "description": "Выбрать чат"},
                 {"command": "deleted", "description": "Архив удалённых по авторам"},
                 {"command": "edited", "description": "Архив изменений по авторам"},
@@ -1686,6 +2339,10 @@ class SecretaryService:
                 logger.warning("Secretary bot profile setup failed method=%s: %s", method, error)
         if self.scheduler_task is None or self.scheduler_task.done():
             self.scheduler_task = asyncio.create_task(self._scheduler(), name="secretary-scheduler")
+        if not self._agent_preflight_message() and (self.agent_task_worker is None or self.agent_task_worker.done()):
+            self.agent_task_worker = asyncio.create_task(
+                self._agent_task_worker_loop(), name="secretary-agent-task-worker",
+            )
         while True:
             try:
                 if time.time() - self.last_history_cleanup >= 24 * 60 * 60:
@@ -1748,6 +2405,7 @@ class SecretaryService:
             headers={"User-Agent": "UtilBot-Secretary/1.0"},
         )
         try:
+            self.agent_emergency_stopped = await asyncio.to_thread(AgentSessionStore.emergency_stopped)
             _, offset = await self._load_startup_state()
             while True:
                 try:
@@ -1774,6 +2432,12 @@ class SecretaryService:
                 self.scheduler_task.cancel()
                 try:
                     await self.scheduler_task
+                except asyncio.CancelledError:
+                    pass
+            if self.agent_task_worker:
+                self.agent_task_worker.cancel()
+                try:
+                    await self.agent_task_worker
                 except asyncio.CancelledError:
                     pass
             await self.session.close()

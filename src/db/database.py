@@ -374,9 +374,174 @@ def init_db():
     );
     CREATE INDEX IF NOT EXISTS idx_pending_media_group_created
         ON pending_media_group_parts(created_at);
+
+    CREATE TABLE IF NOT EXISTS agent_telegram_sessions (
+        owner_user_id INTEGER PRIMARY KEY,
+        telegram_user_id INTEGER NOT NULL,
+        telegram_username TEXT,
+        encrypted_session TEXT NOT NULL,
+        updated_at REAL NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_selected_chats (
+        owner_user_id INTEGER NOT NULL,
+        chat_id INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        selected_at REAL NOT NULL,
+        PRIMARY KEY(owner_user_id, chat_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at REAL NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_groups (
+        owner_user_id INTEGER NOT NULL,
+        peer_id INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        peer_type TEXT NOT NULL DEFAULT 'group',
+        enabled INTEGER NOT NULL DEFAULT 0,
+        monitor_enabled INTEGER NOT NULL DEFAULT 0,
+        auto_analysis INTEGER NOT NULL DEFAULT 0,
+        auto_archive INTEGER NOT NULL DEFAULT 0,
+        archive_mode TEXT NOT NULL DEFAULT 'none',
+        auto_reply INTEGER NOT NULL DEFAULT 0,
+        auto_reactions INTEGER NOT NULL DEFAULT 0,
+        auto_memory INTEGER NOT NULL DEFAULT 0,
+        backfill_days INTEGER NOT NULL DEFAULT 7,
+        last_seen_message_id INTEGER NOT NULL DEFAULT 0,
+        last_processed_message_id INTEGER NOT NULL DEFAULT 0,
+        updated_at REAL NOT NULL,
+        PRIMARY KEY(owner_user_id, peer_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_tasks (
+        id TEXT PRIMARY KEY,
+        owner_user_id INTEGER NOT NULL,
+        source_message_id INTEGER,
+        task_type TEXT NOT NULL,
+        scope_peer_id INTEGER,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        status TEXT NOT NULL DEFAULT 'queued',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at REAL NOT NULL,
+        lease_until REAL,
+        lease_token TEXT,
+        result_chat_id INTEGER,
+        result_message_id INTEGER,
+        last_error TEXT,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL,
+        UNIQUE(owner_user_id, source_message_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_actions (
+        idempotency_key TEXT PRIMARY KEY,
+        owner_user_id INTEGER NOT NULL DEFAULT 0,
+        action_type TEXT NOT NULL,
+        source_peer_id INTEGER,
+        source_message_id INTEGER,
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        payload_hash TEXT NOT NULL,
+        status TEXT NOT NULL,
+        remote_message_id INTEGER,
+        expires_at REAL,
+        notification_chat_id INTEGER,
+        notification_message_id INTEGER,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_archive_refs (
+        source_peer_id INTEGER NOT NULL,
+        source_message_id INTEGER NOT NULL,
+        archive_chat_id INTEGER NOT NULL,
+        archive_message_id INTEGER,
+        media_status TEXT NOT NULL DEFAULT 'text_only',
+        copy_status TEXT NOT NULL DEFAULT 'pending',
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL,
+        PRIMARY KEY(source_peer_id, source_message_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_inbox (
+        peer_id INTEGER NOT NULL,
+        message_id INTEGER NOT NULL,
+        message_date REAL,
+        sender_id INTEGER,
+        media_type TEXT,
+        status TEXT NOT NULL DEFAULT 'observed',
+        analysis_status TEXT NOT NULL DEFAULT 'idle',
+        analysis_label TEXT,
+        analysis_reason TEXT,
+        received_at REAL NOT NULL,
+        PRIMARY KEY(peer_id, message_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_memory_refs (
+        scope_type TEXT NOT NULL,
+        scope_key TEXT NOT NULL,
+        archive_chat_id INTEGER NOT NULL,
+        archive_message_id INTEGER NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 1,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        created_at REAL NOT NULL,
+        PRIMARY KEY(scope_type, scope_key, revision)
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_digests (
+        owner_user_id INTEGER NOT NULL,
+        peer_id INTEGER NOT NULL,
+        digest_day TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'queued',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        source_message_ids_json TEXT NOT NULL DEFAULT '[]',
+        archive_message_id INTEGER,
+        last_error TEXT,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL,
+        PRIMARY KEY(owner_user_id, peer_id, digest_day)
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_archive_config (
+        owner_user_id INTEGER PRIMARY KEY,
+        archive_chat_id INTEGER NOT NULL,
+        archive_title TEXT NOT NULL,
+        test_message_id INTEGER,
+        updated_at REAL NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_worker_state (
+        worker_name TEXT PRIMARY KEY,
+        cursor_json TEXT NOT NULL DEFAULT '{}',
+        updated_at REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_agent_tasks_due
+        ON agent_tasks(status, next_attempt_at, created_at);
+    CREATE INDEX IF NOT EXISTS idx_agent_tasks_owner
+        ON agent_tasks(owner_user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_agent_groups_monitor
+        ON agent_groups(owner_user_id, monitor_enabled);
+    CREATE INDEX IF NOT EXISTS idx_agent_archive_recent
+        ON agent_archive_refs(source_peer_id, source_message_id DESC);
+    CREATE INDEX IF NOT EXISTS idx_agent_inbox_recent
+        ON agent_inbox(status, received_at);
     """)
 
     _ensure_column(conn, "vault_folders", "archived_at TIMESTAMP DEFAULT NULL")
+    _ensure_column(conn, "agent_inbox", "analysis_status TEXT NOT NULL DEFAULT 'idle'")
+    _ensure_column(conn, "agent_inbox", "analysis_label TEXT")
+    _ensure_column(conn, "agent_inbox", "analysis_reason TEXT")
+    _ensure_column(conn, "agent_groups", "auto_memory INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "agent_inbox", "reaction_status TEXT NOT NULL DEFAULT 'off'")
+    _ensure_column(conn, "agent_inbox", "reaction_next_at REAL")
+    _ensure_column(conn, "agent_actions", "owner_user_id INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "agent_actions", "payload_json TEXT NOT NULL DEFAULT '{}'")
+    _ensure_column(conn, "agent_actions", "expires_at REAL")
+    _ensure_column(conn, "agent_actions", "notification_chat_id INTEGER")
+    _ensure_column(conn, "agent_actions", "notification_message_id INTEGER")
     _ensure_column(conn, "vault_folders", "emoji TEXT")
     for row in conn.execute("SELECT id FROM vault_folders WHERE emoji IS NULL OR TRIM(emoji) = ''").fetchall():
         conn.execute("UPDATE vault_folders SET emoji = ? WHERE id = ?", (random_folder_emoji(), row["id"]))
