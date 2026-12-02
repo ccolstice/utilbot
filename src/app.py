@@ -3949,7 +3949,8 @@ async def rss_feed_worker():
         await asyncio.sleep(900)
 
 
-async def _secretary_agent_question(question: str, task_id: str | None = None) -> str:
+async def _secretary_agent_question(question: str, task_id: str | None = None,
+                                    scope_peer_id: int | None = None) -> str:
     if not settings.agent_enabled:
         raise RuntimeError("Secretary Agent is disabled.")
     if not settings.telethon_readonly_poc_enabled:
@@ -3964,6 +3965,7 @@ async def _secretary_agent_question(question: str, task_id: str | None = None) -
         settings.secretary_owner_user_id,
         question,
         task_id=task_id,
+        scope_peer_id=scope_peer_id,
     )
 
 

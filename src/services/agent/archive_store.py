@@ -94,7 +94,8 @@ class AgentArchiveStore:
             conn.close()
 
     @staticmethod
-    def search_index(owner_user_id: int, query: str, limit: int = 20, offset: int = 0) -> list[dict]:
+    def search_index(owner_user_id: int, query: str, limit: int = 20, offset: int = 0,
+                     peer_id: int | None = None) -> list[dict]:
         query = str(query or "").strip().casefold()
         if len(query) >= 2 and query[0] == query[-1] and query[0] in {"'", '"'}:
             # Quoted input asks for this exact phrase, including spaces.
@@ -115,9 +116,11 @@ class AgentArchiveStore:
                           r.archive_message_id, r.source_date, r.search_text, s.title
                    FROM agent_archive_refs r
                    JOIN agent_selected_chats s ON s.chat_id=r.source_peer_id AND s.owner_user_id=?
-                   WHERE r.copy_status='copied' AND r.search_text_folded IS NOT NULL AND """ + predicates + """
+                   WHERE r.copy_status='copied' AND r.search_text_folded IS NOT NULL
+                     AND (? IS NULL OR r.source_peer_id=?) AND """ + predicates + """
                    ORDER BY r.source_date DESC, r.source_message_id DESC LIMIT ? OFFSET ?""",
-                (int(owner_user_id), *terms, max(1, min(int(limit), 21)),
+                (int(owner_user_id), int(peer_id) if peer_id is not None else None,
+                 int(peer_id) if peer_id is not None else None, *terms, max(1, min(int(limit), 21)),
                  max(0, min(int(offset), 10000))),
             ).fetchall()
             return [{key: row[key] for key in row.keys()} for row in rows]
@@ -125,14 +128,16 @@ class AgentArchiveStore:
             conn.close()
 
     @staticmethod
-    def unindexed_copy_count(owner_user_id: int) -> int:
+    def unindexed_copy_count(owner_user_id: int, peer_id: int | None = None) -> int:
         conn = get_connection()
         try:
             row = conn.execute(
                 """SELECT COUNT(*) AS count FROM agent_archive_refs r
                    JOIN agent_selected_chats s ON s.chat_id=r.source_peer_id AND s.owner_user_id=?
-                   WHERE r.copy_status='copied' AND r.search_text_folded IS NULL""",
-                (int(owner_user_id),),
+                   WHERE r.copy_status='copied' AND r.search_text_folded IS NULL
+                     AND (? IS NULL OR r.source_peer_id=?)""",
+                (int(owner_user_id), int(peer_id) if peer_id is not None else None,
+                 int(peer_id) if peer_id is not None else None),
             ).fetchone()
             return int(row["count"] or 0) if row else 0
         finally:
