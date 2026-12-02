@@ -279,6 +279,29 @@ class AgentSessionStore:
             conn.close()
 
     @staticmethod
+    def request_budget_enabled() -> bool:
+        conn = get_connection()
+        try:
+            row = conn.execute("SELECT value FROM agent_settings WHERE key='agent_request_budget_enabled'").fetchone()
+            return bool(row and str(row["value"]) == "1")
+        finally:
+            conn.close()
+
+    @staticmethod
+    def set_request_budget_enabled(enabled: bool) -> bool:
+        conn = get_connection()
+        try:
+            conn.execute(
+                """INSERT INTO agent_settings(key, value, updated_at) VALUES ('agent_request_budget_enabled', ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+                ("1" if enabled else "0", time.time()),
+            )
+            conn.commit()
+            return bool(enabled)
+        finally:
+            conn.close()
+
+    @staticmethod
     def owner_interests() -> str:
         conn = get_connection()
         try:
