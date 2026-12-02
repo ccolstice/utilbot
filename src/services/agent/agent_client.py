@@ -13,9 +13,10 @@ _GLOBAL_AGENT_REQUEST_LOCK = asyncio.Lock()
 
 
 class AgentEndpointError(RuntimeError):
-    def __init__(self, message: str, *, retryable: bool = False):
+    def __init__(self, message: str, *, retryable: bool = False, safe_detail: str = ""):
         super().__init__(message)
         self.retryable = retryable
+        self.safe_detail = safe_detail
 
 
 class AgentClient:
@@ -80,13 +81,24 @@ class AgentClient:
                 raw = await response.content.read(self.MAX_RESPONSE_BYTES + 1)
                 if len(raw) > self.MAX_RESPONSE_BYTES:
                     raise RuntimeError("C.C.earch returned an oversized agent response.")
+                content_type = (response.headers.get("Content-Type") or "missing").split(";", 1)[0].strip().lower()
+                retryable_status = response.status in {408, 429, 500, 502, 503, 504}
                 try:
                     result = json.loads(raw.decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                    raise RuntimeError("C.C.earch returned invalid JSON.") from exc
+                    detail = (
+                        f"C.C.earch returned a non-JSON response "
+                        f"(HTTP {response.status}, content-type {content_type})."
+                    )
+                    if response.status >= 400:
+                        raise AgentEndpointError(
+                            detail, retryable=retryable_status, safe_detail=detail,
+                        ) from exc
+                    raise RuntimeError(detail) from exc
                 if response.status != 200:
                     message = str(result.get("error") or "Agent request failed.") if isinstance(result, dict) else "Agent request failed."
-                    raise AgentEndpointError(message[:500], retryable=response.status in {408, 500, 502, 503, 504})
+                    detail = f"C.C.earch returned HTTP {response.status} (content-type {content_type})."
+                    raise AgentEndpointError(message[:500], retryable=retryable_status, safe_detail=detail)
                 if not isinstance(result, dict) or result.get("ok") is not True or result.get("status") != "completed":
                     raise RuntimeError("C.C.earch returned an incomplete agent response.")
                 if result.get("request_id") != request_id or not isinstance(result.get("text"), str):
