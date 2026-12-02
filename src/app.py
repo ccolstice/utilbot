@@ -2072,6 +2072,38 @@ async def telethon_readonly_poc_handler(message: Message):
             await message.answer(f"❌ Не удалось запустить PoC ({type(exc).__name__}). Подробности смотри в Render Logs.")
 
 
+class Telethon2FAPasswordFilter(Filter):
+    async def __call__(self, message: Message) -> bool:
+        user = message.from_user
+        return bool(
+            message.chat.type == "private"
+            and user
+            and telethon_readonly_poc.waiting_for_2fa_password(user.id, message.chat.id)
+            and message.text is not None
+        )
+
+
+@dp.message(Telethon2FAPasswordFilter())
+async def telethon_2fa_password_handler(message: Message):
+    user = message.from_user
+    if user is None or message.text is None:
+        return
+    is_cancel = message.text.strip().casefold() == "/cancel"
+    password = None if is_cancel else message.text
+    try:
+        await message.delete()
+    except Exception:
+        # Never pass a password onward if we could not remove its Telegram message.
+        telethon_readonly_poc.submit_2fa_password(user.id, message.chat.id, None)
+        await bot.send_message(
+            message.chat.id,
+            "Не удалось удалить сообщение, поэтому пароль не использован. Проверь и удали его вручную; затем отправь /telethonpoc.",
+        )
+        return
+    telethon_readonly_poc.submit_2fa_password(user.id, message.chat.id, password)
+    password = None
+
+
 @dp.callback_query(F.data.startswith("telethonpoc:"))
 async def telethon_readonly_poc_callback(callback: CallbackQuery):
     if not _is_telethon_poc_owner(callback):

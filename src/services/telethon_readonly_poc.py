@@ -17,7 +17,7 @@ import qrcode
 from aiogram import Bot
 from aiogram.types import BufferedInputFile
 from telethon import TelegramClient, events, functions, types
-from telethon.errors import SessionPasswordNeededError
+from telethon.errors import PasswordHashInvalidError, SessionPasswordNeededError
 from telethon.sessions import StringSession
 from telethon.tl.types import Channel, Chat
 
@@ -68,6 +68,9 @@ class TelethonReadonlyPoc:
         self._session_store = AgentSessionStore(settings.agent_session_encryption_key)
         self._login_task: asyncio.Task | None = None
         self._qr_message_id: int | None = None
+        self._password_future: asyncio.Future[str | None] | None = None
+        self._password_owner_id: int | None = None
+        self._password_chat_id: int | None = None
         self._dialogs: dict[int, Any] = {}
         self._operation_lock = asyncio.Lock()
 
@@ -145,6 +148,88 @@ class TelethonReadonlyPoc:
             self._login_task = asyncio.create_task(self._run_qr_login(bot, chat_id))
             return "QR-вход запускается. Сейчас пришлю код для сканирования."
 
+    def waiting_for_2fa_password(self, user_id: int, chat_id: int) -> bool:
+        future = self._password_future
+        return bool(
+            future is not None
+            and not future.done()
+            and self._password_owner_id == int(user_id) == self._settings.secretary_owner_user_id
+            and self._password_chat_id == int(chat_id)
+        )
+
+    def submit_2fa_password(self, user_id: int, chat_id: int, password: str | None) -> bool:
+        if not self.waiting_for_2fa_password(user_id, chat_id):
+            return False
+        future = self._password_future
+        if future is None or future.done():
+            return False
+        future.set_result(password)
+        return True
+
+    async def _request_2fa_password(self, bot: Bot, chat_id: int) -> str | None:
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[str | None] = loop.create_future()
+        self._password_future = future
+        self._password_owner_id = self._settings.secretary_owner_user_id
+        self._password_chat_id = int(chat_id)
+        try:
+            await bot.send_message(
+                chat_id,
+                "Telegram запросил пароль двухэтапной проверки. Если согласен временно отправить его "
+                "в этот личный чат, пришли пароль следующим сообщением: я удалю сообщение сразу и "
+                "не сохраню пароль. Для отмены отправь /cancel. Окно ввода — 2 минуты.",
+            )
+            return await asyncio.wait_for(future, timeout=120)
+        except asyncio.TimeoutError:
+            await bot.send_message(chat_id, "⌛ Время ввода пароля истекло. Сессия не сохранена; отправь /telethonpoc, чтобы начать заново.")
+            return ""
+        finally:
+            if self._password_future is future:
+                self._password_future = None
+                self._password_owner_id = None
+                self._password_chat_id = None
+
+    async def _finish_qr_login(self, bot: Bot, chat_id: int, client: TelegramClient, user) -> bool:
+        if user is None or int(user.id) != self._settings.secretary_owner_user_id:
+            try:
+                await client.disconnect()
+            except Exception:
+                logger.warning("Telethon connection cleanup failed after non-owner login")
+            finally:
+                self._client = None
+            await bot.send_message(
+                chat_id,
+                "❌ Вошёл не тот Telegram-аккаунт. Данные не читались и сессия не сохранялась. "
+                "Я не отзывал вход в чужой аккаунт; при необходимости заверши этот сеанс в официальном Telegram.",
+            )
+            return False
+
+        session_string = client.session.save()
+        if not session_string:
+            raise RuntimeError("Telethon did not produce a persistent session.")
+        try:
+            await asyncio.to_thread(
+                self._session_store.save_session,
+                self._settings.secretary_owner_user_id,
+                user.id,
+                getattr(user, "username", None),
+                session_string,
+            )
+        except Exception:
+            try:
+                await client.disconnect()
+            finally:
+                self._client = None
+            raise
+        label = " ".join(part for part in (user.first_name, user.last_name) if part)
+        await bot.send_message(
+            chat_id,
+            f"✅ Telegram-аккаунт авторизован{': ' + label if label else ''}.\n"
+            "Зашифрованная сессия сохранена в Turso и восстановится после перезапуска.\n"
+            "Теперь отправь /telethonpoc, чтобы выбрать группы.",
+        )
+        return True
+
     async def _send_qr(self, bot: Bot, chat_id: int, url: str) -> int:
         image = qrcode.make(url)
         stream = io.BytesIO()
@@ -184,46 +269,8 @@ class TelethonReadonlyPoc:
                     user = await qr.wait(timeout=self.QR_REFRESH_SECONDS)
                     await self._delete_qr(bot, chat_id)
                     stage = "verify_account"
-                    if int(user.id) != self._settings.secretary_owner_user_id:
-                        try:
-                            await client.disconnect()
-                        except Exception:
-                            logger.warning("Telethon connection cleanup failed after non-owner login")
-                        finally:
-                            self._client = None
-                        await bot.send_message(
-                            chat_id,
-                            "❌ Вошёл не тот Telegram-аккаунт. Данные не читались и сессия не сохранялась. "
-                            "Я не отзывал вход в чужой аккаунт; при необходимости заверши этот сеанс в официальном Telegram.",
-                        )
-                        return
                     stage = "serialize_session"
-                    session_string = client.session.save()
-                    if not session_string:
-                        raise RuntimeError("Telethon did not produce a persistent session.")
-                    try:
-                        stage = "persist_encrypted_session"
-                        await asyncio.to_thread(
-                            self._session_store.save_session,
-                            self._settings.secretary_owner_user_id,
-                            user.id,
-                            getattr(user, "username", None),
-                            session_string,
-                        )
-                    except Exception:
-                        try:
-                            await client.disconnect()
-                        finally:
-                            self._client = None
-                        raise
-                    label = " ".join(part for part in (user.first_name, user.last_name) if part)
-                    stage = "send_success_notice"
-                    await bot.send_message(
-                        chat_id,
-                        f"✅ Telegram-аккаунт авторизован{': ' + label if label else ''}.\n"
-                        "Зашифрованная сессия сохранена в Turso и восстановится после перезапуска.\n"
-                        "Теперь отправь /telethonpoc, чтобы выбрать группы.",
-                    )
+                    await self._finish_qr_login(bot, chat_id, client, user)
                     return
                 except asyncio.TimeoutError:
                     stage = "refresh_qr"
@@ -232,12 +279,28 @@ class TelethonReadonlyPoc:
                 except SessionPasswordNeededError:
                     stage = "two_step_verification_required"
                     await self._delete_qr(bot, chat_id)
-                    await bot.send_message(
-                        chat_id,
-                        "Telegram запросил пароль двухэтапной проверки. Я не принимаю пароли в чате; "
-                        "PoC остановлен без сохранения сессии.",
-                    )
-                    return
+                    for attempt in range(1, 4):
+                        password = await self._request_2fa_password(bot, chat_id)
+                        if password is None:
+                            await bot.send_message(chat_id, "Вход отменён. Сессия не сохранена; отправь /telethonpoc, чтобы начать заново.")
+                            return
+                        if not password:
+                            return
+                        try:
+                            stage = "verify_2fa_password"
+                            entered_password = password
+                            password = None
+                            user = await client.sign_in(password=entered_password)
+                            entered_password = None
+                            stage = "persist_2fa_session"
+                            await self._finish_qr_login(bot, chat_id, client, user)
+                            return
+                        except PasswordHashInvalidError:
+                            entered_password = None
+                            if attempt == 3:
+                                await bot.send_message(chat_id, "Пароль не подошёл три раза. Вход отменён; отправь /telethonpoc, чтобы попробовать снова.")
+                                return
+                            await bot.send_message(chat_id, "Пароль не подошёл. Попробуй ещё раз.")
             stage = "login_timeout"
             await self._delete_qr(bot, chat_id)
             await bot.send_message(chat_id, "⌛ QR-вход истёк. Отправь /telethonpoc, чтобы начать заново.")
