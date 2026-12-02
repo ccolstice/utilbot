@@ -868,7 +868,7 @@ class SecretaryService:
                                 await self._api("editMessageText", {
                                     "chat_id": int(task["result_chat_id"]),
                                     "message_id": int(task["result_message_id"]),
-                                    "text": "Лимит SIWC временно исчерпан. Задача осталась в очереди и продолжится, когда появится свободный лимит.",
+                                    "text": "Внутренний лимит запросов агента временно исчерпан. Задача осталась в очереди и продолжится позже.",
                                     "reply_markup": {"inline_keyboard": [[{"text": "Отменить", "callback_data": f"agent:cancel:{task_id}"}]]},
                                 })
                         continue

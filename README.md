@@ -107,6 +107,7 @@ This owner-only agent runs inside the existing Render service; it does not add a
 - `AGENT_SESSION_ENCRYPTION_KEY` as URL-safe base64 for 32 random bytes
 - `DATABASE_BACKEND=turso`, plus `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`
 - `AGENT_ENABLED=1` to enable the agent, manual tasks, and separately opted-in group automation
+- `AGENT_REQUEST_BUDGET_ENABLED=1` to opt into the agent's local request caps (5/hour, 30/day split into 20 automatic and 10 manual). Defaults to `0`, so the UtilBot-side cap does not block requests.
 - `CHATGPT_AGENT_URL` and `CHATGPT_AGENT_TOKEN` for the existing C.C.earch SIWC endpoint
 - `AGENT_ALLOW_REPLIES=1` and/or `AGENT_ALLOW_REACTIONS=1` only if you want to permit the matching per-group automation controls
 - `SECRETARY_OWNER_USER_ID` must equal your numeric Telegram user ID, and that ID must also be in `OWNER_USER_IDS`

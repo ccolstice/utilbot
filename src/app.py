@@ -1987,7 +1987,8 @@ async def agent_function_poc_handler(message: Message):
 
     progress = await message.answer("Проверяю полный SIWC Function Calling цикл. Это может занять до нескольких минут…")
     try:
-        client = AgentClient(settings.chatgpt_agent_url, settings.chatgpt_agent_token)
+        client = AgentClient(settings.chatgpt_agent_url, settings.chatgpt_agent_token,
+                             request_budget_enabled=settings.agent_request_budget_enabled)
         final_text = await run_agent_function_poc(client, settings.secretary_owner_user_id)
     except Exception as exc:
         logging.error("SIWC function-calling PoC failed (%s)", type(exc).__name__)
@@ -3955,7 +3956,8 @@ async def _secretary_agent_question(question: str, task_id: str | None = None) -
         raise RuntimeError("Telegram group access is disabled.")
     if not settings.chatgpt_agent_url or not settings.chatgpt_agent_token:
         raise RuntimeError("SIWC agent endpoint is not configured.")
-    client = AgentClient(settings.chatgpt_agent_url, settings.chatgpt_agent_token)
+    client = AgentClient(settings.chatgpt_agent_url, settings.chatgpt_agent_token,
+                         request_budget_enabled=settings.agent_request_budget_enabled)
     return await answer_selected_group_question(
         client,
         telethon_readonly_poc,

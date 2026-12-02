@@ -682,7 +682,8 @@ class TelethonReadonlyPoc:
         messages_by_key: dict[tuple[int, int], Any] = {}
         valid_items: list[tuple[int, int]] = []
         try:
-            client = AgentClient(self._settings.chatgpt_agent_url, self._settings.chatgpt_agent_token)
+            client = AgentClient(self._settings.chatgpt_agent_url, self._settings.chatgpt_agent_token,
+                                 request_budget_enabled=self._settings.agent_request_budget_enabled)
             telegram_client = await self._client_or_create()
             for peer_id, message_id in items:
                 entity = self._dialogs.get(peer_id)
@@ -966,7 +967,10 @@ class TelethonReadonlyPoc:
                 "Если обсуждение не имеет самостоятельной ценности, summary должен быть пустой строкой."
             )
             async with AGENT_TASK_LOCK:
-                response = await AgentClient(self._settings.chatgpt_agent_url, self._settings.chatgpt_agent_token).respond(
+                response = await AgentClient(
+                    self._settings.chatgpt_agent_url, self._settings.chatgpt_agent_token,
+                    request_budget_enabled=self._settings.agent_request_budget_enabled,
+                ).respond(
                     user_id=owner_id, request_id=request_id,
                     input_items=[
                         {"role": "developer", "content": prompt},

@@ -29,6 +29,8 @@ services:
         value: "0"
       - key: AGENT_ENABLED
         value: "0"
+      - key: AGENT_REQUEST_BUDGET_ENABLED
+        value: "0"
       - key: AGENT_ALLOW_REPLIES
         value: "0"
       - key: AGENT_ALLOW_REACTIONS
