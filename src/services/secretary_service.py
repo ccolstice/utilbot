@@ -863,7 +863,9 @@ class SecretaryService:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    safe_detail = " ".join(str(exc).split())[:240] if type(exc) is RuntimeError else ""
+                    safe_detail = str(getattr(exc, "safe_detail", "") or "").strip()[:240]
+                    if not safe_detail and type(exc) is RuntimeError:
+                        safe_detail = " ".join(str(exc).split())[:240]
                     if safe_detail:
                         logger.warning(
                             "Secretary Agent task failed task_id=%s error_type=%s detail=%s",
