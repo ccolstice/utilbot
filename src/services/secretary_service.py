@@ -1866,7 +1866,14 @@ class SecretaryService:
         text = raw_text.strip()
         if not chat_id or not text:
             return
-        command = text.split(maxsplit=1)[0].split("@", 1)[0].lower()
+        # Slash/dot commands may include arguments, so route by their first
+        # token. Reply-keyboard buttons are ordinary text and often contain
+        # spaces (for example "🤖 Агент"), so compare the complete label.
+        command = (
+            text.split(maxsplit=1)[0].split("@", 1)[0].lower()
+            if text.startswith(("/", "."))
+            else text.casefold()
+        )
         if text.startswith(("/", ".")):
             with suppress(Exception):
                 await self._api("deleteMessage", {"chat_id": chat_id, "message_id": int(message["message_id"])})
