@@ -8,6 +8,7 @@ import os
 import re
 import tempfile
 import time
+import traceback
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -172,13 +173,17 @@ class TelethonReadonlyPoc:
     async def _run_qr_login(self, bot: Bot, chat_id: int) -> None:
         client = await self._client_or_create()
         deadline = asyncio.get_running_loop().time() + self.LOGIN_TIMEOUT_SECONDS
+        stage = "create_qr"
         try:
             qr = await client.qr_login()
             while asyncio.get_running_loop().time() < deadline:
+                stage = "send_qr"
                 self._qr_message_id = await self._send_qr(bot, chat_id, qr.url)
                 try:
+                    stage = "wait_for_scan"
                     user = await qr.wait(timeout=self.QR_REFRESH_SECONDS)
                     await self._delete_qr(bot, chat_id)
+                    stage = "verify_account"
                     if int(user.id) != self._settings.secretary_owner_user_id:
                         try:
                             await client.disconnect()
@@ -192,10 +197,12 @@ class TelethonReadonlyPoc:
                             "Я не отзывал вход в чужой аккаунт; при необходимости заверши этот сеанс в официальном Telegram.",
                         )
                         return
+                    stage = "serialize_session"
                     session_string = client.session.save()
                     if not session_string:
                         raise RuntimeError("Telethon did not produce a persistent session.")
                     try:
+                        stage = "persist_encrypted_session"
                         await asyncio.to_thread(
                             self._session_store.save_session,
                             self._settings.secretary_owner_user_id,
@@ -210,6 +217,7 @@ class TelethonReadonlyPoc:
                             self._client = None
                         raise
                     label = " ".join(part for part in (user.first_name, user.last_name) if part)
+                    stage = "send_success_notice"
                     await bot.send_message(
                         chat_id,
                         f"✅ Telegram-аккаунт авторизован{': ' + label if label else ''}.\n"
@@ -218,9 +226,11 @@ class TelethonReadonlyPoc:
                     )
                     return
                 except asyncio.TimeoutError:
+                    stage = "refresh_qr"
                     await self._delete_qr(bot, chat_id)
                     qr = await qr.recreate()
                 except SessionPasswordNeededError:
+                    stage = "two_step_verification_required"
                     await self._delete_qr(bot, chat_id)
                     await bot.send_message(
                         chat_id,
@@ -228,6 +238,7 @@ class TelethonReadonlyPoc:
                         "PoC остановлен без сохранения сессии.",
                     )
                     return
+            stage = "login_timeout"
             await self._delete_qr(bot, chat_id)
             await bot.send_message(chat_id, "⌛ QR-вход истёк. Отправь /telethonpoc, чтобы начать заново.")
         except asyncio.CancelledError:
@@ -235,7 +246,15 @@ class TelethonReadonlyPoc:
             raise
         except Exception as exc:
             await self._delete_qr(bot, chat_id)
-            logger.warning("Telethon PoC QR login failed (%s)", type(exc).__name__)
+            frames = traceback.extract_tb(exc.__traceback__)
+            trace = " > ".join(
+                f"{os.path.basename(frame.filename)}:{frame.lineno}:{frame.name}"
+                for frame in frames[-6:]
+            )
+            logger.warning(
+                "Telethon PoC QR login failed (type=%s, stage=%s, trace=%s)",
+                type(exc).__name__, stage, trace or "unavailable",
+            )
             await bot.send_message(
                 chat_id,
                 f"❌ Не удалось войти ({type(exc).__name__}). Повтори /telethonpoc; подробности без секретов в Render Logs.",
