@@ -858,6 +858,17 @@ class SecretaryService:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
+                    safe_detail = " ".join(str(exc).split())[:240] if type(exc) is RuntimeError else ""
+                    if safe_detail:
+                        logger.warning(
+                            "Secretary Agent task failed task_id=%s error_type=%s detail=%s",
+                            task_id, type(exc).__name__, safe_detail,
+                        )
+                    else:
+                        logger.warning(
+                            "Secretary Agent task failed task_id=%s error_type=%s",
+                            task_id, type(exc).__name__,
+                        )
                     if isinstance(exc, AgentBudgetExceeded):
                         retry_at = float(exc.retry_at or (time.time() + 3600))
                         deferred = await self._db(lambda conn: AgentTaskStore.defer_until(
@@ -885,6 +896,8 @@ class SecretaryService:
                             status = "Временная ошибка. Повторю задачу автоматически."
                         elif isinstance(exc, AgentBudgetExceeded) or type(exc).__name__ in {"AgentSessionOwnerMismatch", "AgentSessionStorageNotConfigured", "AgentSessionDecryptionError"}:
                             status = str(exc)[:700]
+                        elif safe_detail:
+                            status = f"Не удалось выполнить задачу: {safe_detail}"
                         else:
                             status = f"Не удалось выполнить задачу ({type(exc).__name__})."
                         with suppress(Exception):
