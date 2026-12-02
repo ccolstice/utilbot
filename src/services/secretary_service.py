@@ -556,54 +556,28 @@ class SecretaryService:
             keyboard)
 
     async def _render_control_panel(self, chat_id: int, text: str, keyboard: list[list[dict[str, str]]],
-                                   message_id: int | None = None):
-        """Keep one persistent, editable control panel in the owner's DM."""
+                                   message_id: int | None = None, *,
+                                   reply_markup: dict[str, Any] | None = None):
+        """Send the current control panel last and remove the previous one."""
         await self._clear_history_media(chat_id)
         key = f"control_panel:{self.owner_id}"
         saved = await self._db(lambda conn: conn.execute(
             "SELECT value FROM secretary_meta WHERE key=?", (key,)
         ).fetchone())
         old_id = int(saved["value"]) if saved and str(saved["value"]).isdigit() else None
-        panel_id = message_id or old_id
-        params = {"chat_id": chat_id, "text": text, "reply_markup": {"inline_keyboard": keyboard}}
-        if panel_id:
-            params["message_id"] = panel_id
-            try:
-                await self._api("editMessageText", params)
-            except TelegramApiError as error:
-                if error.code == 400 and "message is not modified" in str(error).lower():
-                    await self._db(lambda conn: conn.execute(
-                        "INSERT INTO secretary_meta(key, value) VALUES(?, ?) "
-                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(panel_id)),
-                    ))
-                    if old_id and old_id != panel_id:
-                        with suppress(Exception):
-                            await self._api("deleteMessage", {"chat_id": chat_id, "message_id": old_id})
-                    return
-                elif error.code not in {400, 403}:
-                    raise
-                else:
-                    panel_id = None
-            else:
-                await self._db(lambda conn: conn.execute(
-                    "INSERT INTO secretary_meta(key, value) VALUES(?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(panel_id)),
-                ))
-                if old_id and old_id != panel_id:
-                    with suppress(Exception):
-                        await self._api("deleteMessage", {"chat_id": chat_id, "message_id": old_id})
-                return
         sent = await self._api("sendMessage", {
-            "chat_id": chat_id, "text": text, "reply_markup": {"inline_keyboard": keyboard},
+            "chat_id": chat_id,
+            "text": text,
+            "reply_markup": reply_markup or {"inline_keyboard": keyboard},
         })
         new_id = int(sent["message_id"])
         await self._db(lambda conn: conn.execute(
             "INSERT INTO secretary_meta(key, value) VALUES(?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(new_id)),
         ))
-        if panel_id and panel_id != new_id:
+        for stale_id in {old_id, message_id} - {None, new_id}:
             with suppress(Exception):
-                await self._api("deleteMessage", {"chat_id": chat_id, "message_id": panel_id})
+                await self._api("deleteMessage", {"chat_id": chat_id, "message_id": stale_id})
 
     async def _clear_history_media(self, chat_id: int):
         key = f"history_media:{self.owner_id}"
@@ -658,12 +632,16 @@ class SecretaryService:
 
     async def _send_dm_menu(self, chat_id: int, message_id: int | None = None):
         await self._render_control_panel(chat_id,
-            "Секретарь. Архив сообщений разложен по авторам; выбранный чат используется для команд.", [
-                [{"text": "🤖 Агент", "callback_data": "agent:menu"}],
-                [{"text": "🗂 Архив", "callback_data": "hist:root"}],
-                [{"text": "💬 Выбрать чат", "callback_data": "hist:chats"}],
-                [{"text": "❔ Команды", "callback_data": "hist:help"}],
-            ], message_id)
+            "Секретарь. Выбери раздел кнопками внизу чата.", [], message_id,
+            reply_markup={
+                "keyboard": [
+                    [{"text": "🤖 Агент"}, {"text": "💬 Чаты"}],
+                    [{"text": "🗂 Архив"}, {"text": "🧾 Ошибки"}],
+                    [{"text": "❔ HELP"}, {"text": "🏠 Меню"}],
+                ],
+                "resize_keyboard": True,
+                "is_persistent": True,
+            })
 
     def _agent_preflight_message(self) -> str | None:
         if self.agent_emergency_stopped:
@@ -1902,6 +1880,29 @@ class SecretaryService:
             self.agent_backfill_waiting_peer = None
             await self._agent_menu(chat_id)
             return
+        # Persistent reply-keyboard actions must be handled before the
+        # free-form agent question state, or they would become task prompts.
+        if command in {"💬 чаты", "💬 выбрать чат", "/chats"}:
+            await self._show_chats(chat_id)
+            return
+        if command in {"🗂 архив", "/archive"}:
+            await self._render_control_panel(chat_id, "Архив сообщений. Выбери тип:", [
+                [{"text": "🗑 Удалённые", "callback_data": "hist:deleted:0"}],
+                [{"text": "✏️ Изменённые", "callback_data": "hist:edited:0"}],
+                [{"text": "🏠 Меню", "callback_data": "hist:menu"}],
+            ])
+            return
+        if command in {"🧾 ошибки", "🧾 отказавшие обновления", "/failures"}:
+            await self._show_update_failures(chat_id)
+            return
+        if command in {"❔ help", "/help"}:
+            await self._send_dm_help(chat_id)
+            return
+        if command == "🏠 меню":
+            self.agent_waiting_for_question = False
+            self.agent_backfill_waiting_peer = None
+            await self._send_dm_menu(chat_id)
+            return
         if command == "/agentremember":
             self.agent_waiting_for_question = False
             self.agent_backfill_waiting_peer = None
@@ -1952,22 +1953,16 @@ class SecretaryService:
             self.agent_question_scope_peer = None
             await self._run_agent_question(chat_id, text, int(message.get("message_id") or 0), scope_peer_id)
             return
-        if command in {"/chats", "💬 выбрать чат"}:
-            await self._show_chats(chat_id)
-            return
         if command in {"/deleted", "🗑 удалённые сообщения"}:
             await self._show_history(chat_id, "deleted")
             return
         if command in {"/edited", "✏️ изменённые сообщения"}:
             await self._show_history(chat_id, "edited")
             return
-        if command in {"/failures", "🧾 отказавшие обновления"}:
-            await self._show_update_failures(chat_id)
-            return
-        if command in {"/help"}:
-            await self._send_dm_help(chat_id)
-            return
-        if command in {"/cancel"}:
+        if command in {"/cancel", "🏠 меню"}:
+            if command == "🏠 меню":
+                await self._send_dm_menu(chat_id)
+                return
             self.agent_waiting_for_question = False
             await self._db(lambda conn: conn.execute("DELETE FROM secretary_sessions WHERE owner_id=?", (self.owner_id,)))
             await self._render_control_panel(chat_id, "Выбор чата сброшен.", [
