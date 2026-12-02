@@ -33,6 +33,8 @@ class AgentDataDeletionTests(unittest.TestCase):
           CREATE TABLE agent_archive_config (owner_user_id INTEGER);
           CREATE TABLE agent_ai_requests (owner_user_id INTEGER);
           CREATE TABLE agent_telegram_sessions (owner_user_id INTEGER);
+          CREATE TABLE agent_telegram_accounts (owner_user_id INTEGER, telegram_user_id INTEGER);
+          CREATE TABLE agent_account_features (owner_user_id INTEGER, feature TEXT, telegram_user_id INTEGER);
           CREATE TABLE agent_settings (key TEXT PRIMARY KEY, value TEXT, updated_at REAL);
           CREATE TABLE agent_worker_state (worker_name TEXT);
           INSERT INTO agent_archive_refs (source_peer_id, source_message_id, archive_chat_id,
@@ -157,7 +159,7 @@ class AgentDataDeletionTests(unittest.TestCase):
         try:
             for table in ("agent_archive_refs", "agent_memory_refs", "agent_inbox", "agent_tasks",
                           "agent_actions", "agent_selected_chats", "agent_groups", "agent_ai_requests",
-                          "agent_telegram_sessions"):
+                          "agent_telegram_sessions", "agent_telegram_accounts", "agent_account_features"):
                 self.assertEqual(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0, table)
             self.assertEqual(conn.execute("SELECT value FROM agent_settings WHERE key='agent_emergency_stop'").fetchone()[0], "1")
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM agent_settings WHERE key='unrelated'").fetchone()[0], 1)

@@ -1695,7 +1695,7 @@ class SecretaryService:
                           {"text": "⬅️ Данные", "callback_data": "agent:data"}]], message_id)
             elif action == "data_all_confirm":
                 await self._render_control_panel(chat_id,
-                    "Подтверди полную очистку: будут удалены известные архивные копии и медиа в приватной группе, память, сводки, задачи, настройки и зашифрованная Telethon-сессия. Агент отзовёт эту Telegram-сессию, если Telegram подтвердит выход. Исходные сообщения в группах останутся. Очистку нельзя отменить.",
+                    "Подтверди полную очистку: будут удалены известные архивные копии и медиа в приватной группе, память, сводки, задачи, настройки и все зашифрованные Telethon-сессии. Агент отзовёт подключённые Telegram-аккаунты. Исходные сообщения в группах останутся. Очистку нельзя отменить.",
                     [[{"text": "🗑 Да, очистить всё", "callback_data": "agent:data_all_run"}],
                      [{"text": "Отмена", "callback_data": "agent:data"}]], message_id)
             elif action == "data_all_run":
@@ -1703,7 +1703,14 @@ class SecretaryService:
                     result = await self.agent_clear_all_data_handler() if self.agent_clear_all_data_handler else {}
                     self.agent_emergency_stopped = True
                     revoked = bool(result.get("session_revoked"))
-                    status = "Полная очистка завершена; Telegram подтвердил отзыв Telethon-сессии." if revoked else "Данные агента очищены, локальная сессия удалена. Telegram не подтвердил отзыв; при необходимости заверши её в Telegram → Настройки → Устройства."
+                    had_authorized_sessions = bool(result.get("session_was_authorized"))
+                    status = (
+                        "Полная очистка завершена; Telegram подтвердил отзыв всех активных сессий."
+                        if revoked and had_authorized_sessions else
+                        "Полная очистка завершена; сохранённые сессии уже были неактивны."
+                        if revoked else
+                        "Данные агента очищены, локальные сессии удалены. Проверь подключённые устройства Telegram."
+                    )
                     await self._render_control_panel(chat_id,
                         f"{status}\nУдалено архивных сообщений: {int(result.get('deleted_archive_messages', 0))}. Аварийная остановка включена.",
                         [[{"text": "🤖 Агент", "callback_data": "agent:menu"}]], message_id)
@@ -1715,15 +1722,17 @@ class SecretaryService:
                           {"text": "⬅️ Данные", "callback_data": "agent:data"}]], message_id)
             elif action == "data_session_confirm":
                 await self._render_control_panel(chat_id,
-                    "Отозвать Telegram-сессию UtilBot? Мониторинг и автоматические режимы остановятся, зашифрованная сессия будет удалена. Архив и память останутся.",
-                    [[{"text": "🔐 Отозвать сессию", "callback_data": "agent:data_session_run"}],
+                    "Отозвать все подключённые Telegram-сессии Secretary? Мониторинг и автоматические режимы остановятся, зашифрованные сессии будут удалены. Архив и память останутся.",
+                    [[{"text": "🔐 Отозвать сессии", "callback_data": "agent:data_session_run"}],
                      [{"text": "Отмена", "callback_data": "agent:data"}]], message_id)
             elif action == "data_session_run":
                 try:
                     result = await self.agent_revoke_session_handler() if self.agent_revoke_session_handler else {}
                     self.agent_emergency_stopped = True
-                    if result.get("session_revoked"):
-                        status = "Telegram подтвердил отзыв сессии."
+                    if result.get("session_revoked") and result.get("session_was_authorized"):
+                        status = "Telegram подтвердил отзыв подключённых активных сессий."
+                    elif result.get("session_revoked"):
+                        status = "Сохранённые сессии уже не были авторизованы в Telegram."
                     elif result.get("session_was_authorized"):
                         status = "Telegram не подтвердил отзыв. Зашифрованная копия удалена; проверь Настройки → Устройства в Telegram."
                     else:
@@ -1874,6 +1883,17 @@ class SecretaryService:
             if text.startswith(("/", "."))
             else text.casefold()
         )
+        # Reply-keyboard buttons arrive as ordinary user messages. Remove the
+        # button echo before rendering the next control panel so the chat does
+        # not accumulate navigation labels between Secretary screens.
+        if command in {
+            "🤖 агент", "💬 чаты", "🗂 архив", "🧾 ошибки", "❔ help", "🏠 меню",
+        }:
+            with suppress(Exception):
+                await self._api("deleteMessage", {
+                    "chat_id": chat_id,
+                    "message_id": int(message["message_id"]),
+                })
         if text.startswith(("/", ".")):
             with suppress(Exception):
                 await self._api("deleteMessage", {"chat_id": chat_id, "message_id": int(message["message_id"])})
