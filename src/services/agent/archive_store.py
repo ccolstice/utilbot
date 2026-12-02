@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+import re
 
 from src.db.database import get_connection
 
@@ -94,6 +95,19 @@ class AgentArchiveStore:
 
     @staticmethod
     def search_index(owner_user_id: int, query: str, limit: int = 20, offset: int = 0) -> list[dict]:
+        query = str(query or "").strip().casefold()
+        if len(query) >= 2 and query[0] == query[-1] and query[0] in {"'", '"'}:
+            # Quoted input asks for this exact phrase, including spaces.
+            terms = [query[1:-1].strip()]
+        else:
+            # Unquoted input is an AND search: every word must occur, in any
+            # order. This makes short multi-keyword queries useful without
+            # adding an external search service or pretending to be semantic.
+            terms = list(dict.fromkeys(re.findall(r"[^\W_]+", query, flags=re.UNICODE)))
+        terms = [term for term in terms if term]
+        if not terms:
+            return []
+        predicates = " AND ".join("instr(r.search_text_folded, ?) > 0" for _ in terms)
         conn = get_connection()
         try:
             rows = conn.execute(
@@ -101,10 +115,9 @@ class AgentArchiveStore:
                           r.archive_message_id, r.source_date, r.search_text, s.title
                    FROM agent_archive_refs r
                    JOIN agent_selected_chats s ON s.chat_id=r.source_peer_id AND s.owner_user_id=?
-                   WHERE r.copy_status='copied' AND r.search_text_folded IS NOT NULL
-                     AND instr(r.search_text_folded, ?) > 0
+                   WHERE r.copy_status='copied' AND r.search_text_folded IS NOT NULL AND """ + predicates + """
                    ORDER BY r.source_date DESC, r.source_message_id DESC LIMIT ? OFFSET ?""",
-                (int(owner_user_id), str(query).casefold()[:200], max(1, min(int(limit), 21)),
+                (int(owner_user_id), *terms, max(1, min(int(limit), 21)),
                  max(0, min(int(offset), 10000))),
             ).fetchall()
             return [{key: row[key] for key in row.keys()} for row in rows]

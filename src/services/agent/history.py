@@ -17,6 +17,22 @@ def source_link(peer_id: int, message_id: int, entity: Any | None = None) -> str
     return None
 
 
+def format_search_hit(group_id: int, message: Any, entity: Any) -> dict[str, Any]:
+    """Return bounded source metadata for one Telegram search result."""
+    date = getattr(message, "date", None)
+    if date and date.tzinfo is None:
+        date = date.replace(tzinfo=timezone.utc)
+    message_id = int(message.id)
+    return {
+        "message_id": message_id,
+        "sender_id": int(message.sender_id) if getattr(message, "sender_id", None) is not None else None,
+        "date": date.isoformat() if date else None,
+        "source_link": source_link(group_id, message_id, entity),
+        # Telegram exposes media captions through message.message as well.
+        "text": (getattr(message, "message", None) or "[сообщение без текста]").strip()[:500],
+    }
+
+
 async def read_history_page(client: Any, entity: Any, group_id: int, *, days: int,
                             limit: int, before_message_id: int = 0) -> dict[str, Any]:
     """Read one newest-first Telegram page and return chronological, deduplicated context."""

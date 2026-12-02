@@ -5,7 +5,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
-from src.services.agent.history import read_history_page
+from src.services.agent.history import format_search_hit, read_history_page
 
 
 class FakeTelegramClient:
@@ -151,6 +151,14 @@ class AgentHistoryTests(unittest.IsolatedAsyncioTestCase):
         encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self.assertLessEqual(len(encoded), 38 * 1024)
         self.assertFalse(result["has_more"])
+
+    def test_search_hit_keeps_source_link_and_bounded_caption_text(self):
+        message = make_message(77, datetime.now(timezone.utc))
+        message.message = "caption searchable text " + ("x" * 600)
+        result = format_search_hit(-100123, message, SimpleNamespace(username="selected_group"))
+        self.assertEqual(result["source_link"], "https://t.me/selected_group/77")
+        self.assertEqual(result["text"], message.message[:500])
+        self.assertEqual(result["sender_id"], 177)
 
 
 if __name__ == "__main__":

@@ -27,7 +27,7 @@ from src.services.agent.archive_store import AgentArchiveStore
 from src.services.agent.archive_delete import delete_archive_copies
 from src.services.agent.agent_client import AgentClient
 from src.services.agent.budget import AGENT_TASK_LOCK, AgentBudgetExceeded
-from src.services.agent.history import read_history_page, source_link
+from src.services.agent.history import format_search_hit, read_history_page, source_link
 from src.services.agent.classifier import classify_messages
 from src.services.agent.memory_store import AgentMemoryStore, MEMORY_SCOPES
 from src.services.agent.action_store import AgentActionStore
@@ -1174,16 +1174,14 @@ class TelethonReadonlyPoc:
         async for message in client.iter_messages(entity, search=query, limit=limit):
             if bool(getattr(message, "out", False)):
                 continue
-            date = message.date
-            if date and date.tzinfo is None:
-                date = date.replace(tzinfo=timezone.utc)
-            results.append({
-                "message_id": int(message.id),
-                "sender_id": int(message.sender_id) if message.sender_id is not None else None,
-                "date": date.isoformat() if date else None,
-                "text": (message.message or "[сообщение без текста]").strip()[:500],
-            })
-        return {"chat_id": group_id, "title": self.group_title(group_id), "query": query, "messages": results}
+            results.append(format_search_hit(group_id, message, entity))
+        return {
+            "chat_id": group_id, "title": self.group_title(group_id), "query": query,
+            "messages": results,
+            "search_scope": "telegram_group_search",
+            "complete": False,
+            "coverage_note": "Telegram search returns a bounded result set; this is not a complete scan of group history.",
+        }
 
     async def get_selected_message_context(self, group_id: int, message_id: int) -> dict[str, Any]:
         await self._require_agent_active()
@@ -1327,7 +1325,10 @@ class TelethonReadonlyPoc:
         page_rows = await asyncio.to_thread(
             AgentArchiveStore.search_index, owner_id, query, limit + 1, offset,
         )
-        has_more = len(page_rows) > limit or (scanned >= scan_cap and offset < 10000)
+        # A capped legacy Telegram Search scan cannot be resumed past the cap
+        # with this endpoint. Report incomplete coverage, but do not invite a
+        # model to request the same unresumable page forever.
+        has_more = len(page_rows) > limit
         candidates = []
         for row in page_rows[:limit]:
             peer_id = int(row["source_peer_id"])
