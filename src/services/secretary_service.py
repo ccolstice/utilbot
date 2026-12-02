@@ -22,6 +22,7 @@ from src.db.database import DATABASE_BACKEND, get_connection
 from src.services.chatgpt_ai_service import ChatGptAiService
 from src.services.agent.task_store import AgentTaskStore
 from src.services.agent.session_store import AgentSessionStore, decode_session_key
+from src.services.agent.budget import AgentBudgetExceeded
 
 logger = logging.getLogger(__name__)
 _DB_LOCK = threading.Lock()
@@ -790,7 +791,7 @@ class SecretaryService:
                         retrying = retry_allowed and int(task["attempts"]) < AgentTaskStore.MAX_ATTEMPTS
                         if retrying:
                             status = "Временная ошибка. Повторю задачу автоматически."
-                        elif type(exc).__name__ in {"AgentSessionOwnerMismatch", "AgentSessionStorageNotConfigured", "AgentSessionDecryptionError"}:
+                        elif isinstance(exc, AgentBudgetExceeded) or type(exc).__name__ in {"AgentSessionOwnerMismatch", "AgentSessionStorageNotConfigured", "AgentSessionDecryptionError"}:
                             status = str(exc)[:700]
                         else:
                             status = f"Не удалось выполнить задачу ({type(exc).__name__})."

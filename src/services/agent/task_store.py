@@ -126,6 +126,46 @@ class AgentTaskStore:
             conn.close()
 
     @staticmethod
+    def get_task_metadata(task_id: str) -> dict:
+        conn = get_connection()
+        try:
+            row = conn.execute("SELECT metadata_json FROM agent_tasks WHERE id=?", (str(task_id),)).fetchone()
+            if not row:
+                return {}
+            try:
+                value = json.loads(row["metadata_json"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                return {}
+            return value if isinstance(value, dict) else {}
+        finally:
+            conn.close()
+
+    @staticmethod
+    def update_task_progress(task_id: str, **updates) -> bool:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT metadata_json FROM agent_tasks WHERE id=? AND status='processing'", (str(task_id),),
+            ).fetchone()
+            if not row:
+                return False
+            try:
+                metadata = json.loads(row["metadata_json"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                metadata = {}
+            if not isinstance(metadata, dict):
+                metadata = {}
+            metadata.update(updates)
+            cursor = conn.execute(
+                "UPDATE agent_tasks SET metadata_json=?, updated_at=? WHERE id=? AND status='processing'",
+                (json.dumps(metadata, ensure_ascii=False, separators=(",", ":")), time.time(), str(task_id)),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+        finally:
+            conn.close()
+
+    @staticmethod
     def claim_next(conn, lease_seconds: int = 3600) -> dict | None:
         now = time.time()
         # A worker that died while holding a lease leaves no long-lived task lock.

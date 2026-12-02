@@ -73,6 +73,19 @@ class AgentArchiveStore:
             conn.close()
 
     @staticmethod
+    def source_for_archive_message(archive_chat_id: int, archive_message_id: int) -> tuple[int, int] | None:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT source_peer_id, source_message_id FROM agent_archive_refs "
+                "WHERE archive_chat_id=? AND archive_message_id=? AND copy_status='copied'",
+                (int(archive_chat_id), int(archive_message_id)),
+            ).fetchone()
+            return (int(row["source_peer_id"]), int(row["source_message_id"])) if row else None
+        finally:
+            conn.close()
+
+    @staticmethod
     def save_config(owner_user_id: int, chat_id: int, title: str, test_message_id: int | None) -> None:
         conn = get_connection()
         try:

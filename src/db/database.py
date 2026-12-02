@@ -397,6 +397,13 @@ def init_db():
         updated_at REAL NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS agent_ai_requests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        owner_user_id INTEGER NOT NULL,
+        request_kind TEXT NOT NULL,
+        created_at REAL NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS agent_groups (
         owner_user_id INTEGER NOT NULL,
         peer_id INTEGER NOT NULL,
@@ -526,6 +533,10 @@ def init_db():
         ON agent_groups(owner_user_id, monitor_enabled);
     CREATE INDEX IF NOT EXISTS idx_agent_archive_recent
         ON agent_archive_refs(source_peer_id, source_message_id DESC);
+    CREATE INDEX IF NOT EXISTS idx_agent_archive_remote
+        ON agent_archive_refs(archive_chat_id, archive_message_id);
+    CREATE INDEX IF NOT EXISTS idx_agent_ai_requests_owner_time
+        ON agent_ai_requests(owner_user_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_agent_inbox_recent
         ON agent_inbox(status, received_at);
     """)

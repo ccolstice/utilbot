@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 from aiohttp import web
 
@@ -32,12 +33,13 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
         try:
             port = site._server.sockets[0].getsockname()[1]
             client = AgentClient(f"http://127.0.0.1:{port}/internal/agent/respond", "unit-test-token")
-            result = await client.respond(
-                user_id=123456,
-                request_id="req-1",
-                input_items=[{"role": "user", "content": "hello"}],
-                tools=[],
-            )
+            with patch("src.services.agent.agent_client.AgentRequestBudget.reserve", return_value=True):
+                result = await client.respond(
+                    user_id=123456,
+                    request_id="req-1",
+                    input_items=[{"role": "user", "content": "hello"}],
+                    tools=[],
+                )
         finally:
             await runner.cleanup()
 
