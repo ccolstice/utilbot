@@ -2009,7 +2009,7 @@ def _is_telethon_poc_owner(event: Message | CallbackQuery) -> bool:
     )
 
 
-async def _show_telethon_groups(target: Message | CallbackQuery) -> None:
+async def _show_telethon_groups(target: Message | CallbackQuery, page: int = 0) -> None:
     groups = await telethon_readonly_poc.list_groups()
     selected_ids = await asyncio.to_thread(
         AgentSessionStore.selected_chat_ids,
@@ -2023,16 +2023,26 @@ async def _show_telethon_groups(target: Message | CallbackQuery) -> None:
             await target.answer(text)
         return
 
+    page_size = 10
+    page_count = max(1, (len(groups) + page_size - 1) // page_size)
+    page = max(0, min(int(page), page_count - 1))
     rows = [
         [InlineKeyboardButton(
             text=f"{'✅ ' if chat_id in selected_ids else ''}{title[:44]}",
-            callback_data=f"telethonpoc:group:{chat_id}",
+            callback_data=f"telethonpoc:group:{chat_id}:{page}",
         )]
-        for chat_id, title in groups
+        for chat_id, title in groups[page * page_size:(page + 1) * page_size]
     ]
+    navigation = []
+    if page > 0:
+        navigation.append(InlineKeyboardButton(text="⬅️", callback_data=f"telethonpoc:groups_page:{page - 1}"))
+    if (page + 1) * page_size < len(groups):
+        navigation.append(InlineKeyboardButton(text="➡️", callback_data=f"telethonpoc:groups_page:{page + 1}"))
+    if navigation:
+        rows.append(navigation)
     keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
     text = (
-        f"Группы из последних диалогов: {len(groups)}. Выбери группу, чтобы посмотреть сообщения "
+        f"Группы из последних диалогов: {len(groups)} · страница {page + 1}/{page_count}. Выбери группу, чтобы посмотреть сообщения "
         "или добавить её в список агента. Сохранение группы пока не включает мониторинг."
     )
     if isinstance(target, CallbackQuery) and target.message:
@@ -2117,11 +2127,15 @@ async def telethon_readonly_poc_callback(callback: CallbackQuery):
         if len(parts) == 2 and parts[1] == "groups":
             await _show_telethon_groups(callback)
             return
-        if len(parts) != 3:
+        if len(parts) == 3 and parts[1] == "groups_page":
+            await _show_telethon_groups(callback, int(parts[2]))
+            return
+        if len(parts) not in {3, 4}:
             await callback.message.answer("Кнопка устарела. Отправь /telethonpoc.")
             return
         action, raw_chat_id = parts[1], parts[2]
         chat_id = int(raw_chat_id)
+        page = int(parts[3]) if len(parts) == 4 else 0
         if action == "group":
             title, messages = await telethon_readonly_poc.recent_messages(chat_id)
             selected_ids = await asyncio.to_thread(
@@ -2137,10 +2151,10 @@ async def telethon_readonly_poc_callback(callback: CallbackQuery):
             markup = InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(
                     text="✅ Убрать из списка агента" if is_selected else "📌 Добавить в список агента",
-                    callback_data=f"telethonpoc:select:{chat_id}",
+                    callback_data=f"telethonpoc:select:{chat_id}:{page}",
                 )],
-                [InlineKeyboardButton(text="👂 Ждать одно новое сообщение", callback_data=f"telethonpoc:listen:{chat_id}")],
-                [InlineKeyboardButton(text="⬅️ Список групп", callback_data="telethonpoc:groups")],
+                [InlineKeyboardButton(text="👂 Ждать одно новое сообщение", callback_data=f"telethonpoc:listen:{chat_id}:{page}")],
+                [InlineKeyboardButton(text="⬅️ Список групп", callback_data=f"telethonpoc:groups_page:{page}")],
             ])
             await callback.message.edit_text("\n\n".join(lines)[:3900], reply_markup=markup)
             return
@@ -2157,7 +2171,7 @@ async def telethon_readonly_poc_callback(callback: CallbackQuery):
                 if selected else
                 "Группа удалена из списка агента."
             )
-            await _show_telethon_groups(callback)
+            await _show_telethon_groups(callback, page)
             return
         if action == "listen":
             progress = await callback.message.answer("👂 Жду одно новое сообщение в выбранной группе, максимум 2 минуты…")
