@@ -605,18 +605,18 @@ class TelethonReadonlyPoc:
             if getattr(sender, "username", None) and not author.endswith(f"@{sender.username}"):
                 author = f"{author} (@{sender.username})"
             source_title = str(getattr(source_entity, "title", f"Группа {peer_id}"))[:160]
-            date = message.date.astimezone(timezone.utc).isoformat() if message.date else "неизвестно"
+            date = (message.date.astimezone(timezone(timedelta(hours=3))).strftime("%d.%m.%Y %H:%M")
+                    if message.date else "дата неизвестна")
             link = ""
             raw_peer = str(abs(int(peer_id)))
             if raw_peer.startswith("100"):
                 link = f"https://t.me/c/{raw_peer[3:]}/{int(message_id)}"
             body = (message.message or "[сообщение без текста]").strip()
-            header = (
-                f"{marker}\nИсточник: {source_title} ({peer_id}), сообщение {message_id}\n"
-                f"Автор: {author}\nДата: {date}"
-                + (f"\nСсылка: {link}" if link else "")
-            )
+            header = f"{marker}\n📍 {source_title} · {date}\n👤 {author}"
+            if link:
+                header += f"\n🔗 {link}"
             caption = f"{header}\n\n{body}"[:4000]
+            marker_entities = [types.MessageEntitySpoiler(offset=0, length=len(marker))]
             media = getattr(message, "media", None)
             media_size = getattr(getattr(message, "file", None), "size", None)
             media_status = "none"
@@ -624,11 +624,13 @@ class TelethonReadonlyPoc:
             try:
                 if media is not None and media_size and int(media_size) > self.ARCHIVE_MEDIA_MAX_BYTES:
                     media_status = "too_large"
-                    result = await client.send_message(archive_entity, caption, link_preview=False)
+                    result = await client.send_message(archive_entity, caption, link_preview=False,
+                                                      formatting_entities=marker_entities)
                 elif media is not None:
                     if not media_size:
                         media_status = "size_unknown"
-                        result = await client.send_message(archive_entity, caption, link_preview=False)
+                        result = await client.send_message(archive_entity, caption, link_preview=False,
+                                                          formatting_entities=marker_entities)
                         await asyncio.to_thread(
                             AgentArchiveStore.set_copy_status, int(peer_id), int(message_id), "copied",
                             archive_message_id=int(result.id), media_status=media_status,
@@ -640,15 +642,21 @@ class TelethonReadonlyPoc:
                     downloaded = await client.download_media(message, file=temp_path)
                     if not downloaded or not os.path.isfile(downloaded):
                         media_status = "download_failed"
-                        result = await client.send_message(archive_entity, caption, link_preview=False)
+                        result = await client.send_message(archive_entity, caption, link_preview=False,
+                                                          formatting_entities=marker_entities)
                     elif os.path.getsize(downloaded) > self.ARCHIVE_MEDIA_MAX_BYTES:
                         media_status = "too_large"
-                        result = await client.send_message(archive_entity, caption, link_preview=False)
+                        result = await client.send_message(archive_entity, caption, link_preview=False,
+                                                          formatting_entities=marker_entities)
                     else:
                         media_status = "copied"
-                        result = await client.send_file(archive_entity, downloaded, caption=caption[:1024])
+                        result = await client.send_file(
+                            archive_entity, downloaded, caption=caption[:1024],
+                            formatting_entities=marker_entities,
+                        )
                 else:
-                    result = await client.send_message(archive_entity, caption, link_preview=False)
+                    result = await client.send_message(archive_entity, caption, link_preview=False,
+                                                       formatting_entities=marker_entities)
                 await asyncio.to_thread(
                     AgentArchiveStore.set_copy_status, int(peer_id), int(message_id), "copied",
                     archive_message_id=int(result.id), media_status=media_status,
@@ -1363,7 +1371,7 @@ class TelethonReadonlyPoc:
         return result
 
     async def search_archived_group_messages(self, query: str, limit: int = 10,
-                                            offset: int = 0) -> dict[str, Any]:
+                                            offset: int = 0, peer_id: int | None = None) -> dict[str, Any]:
         """Search indexed source copies in the owner's private archive, never arbitrary archive chat content."""
         await self._require_agent_active()
         query = (query or "").strip()
@@ -1374,10 +1382,12 @@ class TelethonReadonlyPoc:
             raise ValueError("Archive search offset must be an integer between 0 and 10000.")
         owner_id = self._settings.secretary_owner_user_id
         selected = await asyncio.to_thread(AgentSessionStore.selected_chat_ids, owner_id)
+        if peer_id is not None and int(peer_id) not in selected:
+            raise PermissionError("Source group is not selected by the owner.")
         config = await asyncio.to_thread(AgentArchiveStore.get_config, owner_id)
         if not config:
             return {"query": query, "messages": [], "archive_configured": False}
-        unindexed_count = await asyncio.to_thread(AgentArchiveStore.unindexed_copy_count, owner_id)
+        unindexed_count = await asyncio.to_thread(AgentArchiveStore.unindexed_copy_count, owner_id, peer_id)
         scanned = 0
         scan_cap = 1000
         seen: set[tuple[int, int]] = set()
@@ -1395,7 +1405,8 @@ class TelethonReadonlyPoc:
                     AgentArchiveStore.source_for_archive_message,
                     int(config["archive_chat_id"]), int(archived.id),
                 )
-                if not source or source[0] not in selected or source in seen:
+                if (not source or source[0] not in selected or
+                        (peer_id is not None and source[0] != int(peer_id)) or source in seen):
                     continue
                 seen.add(source)
                 body = (archived.message or "").split("\n\n", 1)
@@ -1413,7 +1424,7 @@ class TelethonReadonlyPoc:
                     archive_message_id=int(archived.id), search_text=text, source_date=date_text,
                 )
         page_rows = await asyncio.to_thread(
-            AgentArchiveStore.search_index, owner_id, query, limit + 1, offset,
+            AgentArchiveStore.search_index, owner_id, query, limit + 1, offset, peer_id,
         )
         # A capped legacy Telegram Search scan cannot be resumed past the cap
         # with this endpoint. Report incomplete coverage, but do not invite a

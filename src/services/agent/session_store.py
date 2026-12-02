@@ -502,7 +502,7 @@ class AgentSessionStore:
                 conn.execute(
                     """UPDATE agent_inbox SET status='archive_skipped'
                        WHERE peer_id=? AND status='archive_pending'
-                         AND NOT (analysis_status='classified' AND analysis_label IN ('SAVE','DIGEST','HIGH'))""",
+                         AND NOT (analysis_status='classified' AND analysis_label IN ('SAVE','HIGH'))""",
                     (int(chat_id),),
                 )
             conn.commit()
@@ -720,7 +720,7 @@ class AgentSessionStore:
                    WHERE i.status='archive_pending' AND g.enabled=1 AND g.monitor_enabled=1
                      AND (g.archive_mode='all' OR
                           (g.archive_mode='important' AND i.analysis_status IN ('classified','done')
-                           AND i.analysis_label IN ('SAVE','DIGEST','HIGH')))
+                           AND i.analysis_label IN ('SAVE','HIGH')))
                    ORDER BY i.received_at ASC LIMIT ?""",
                 (int(owner_user_id), max(1, min(int(limit), 25))),
             ).fetchall()
@@ -792,7 +792,8 @@ class AgentSessionStore:
                 (int(peer_id),),
             ).fetchone()
             archive_mode = str(group["archive_mode"] or "none") if group else "none"
-            inbox_status = "archive_pending" if label != "IGNORE" and archive_mode != "none" else "observed"
+            should_copy = label in {"SAVE", "HIGH"}
+            inbox_status = "archive_pending" if should_copy and archive_mode != "none" else "observed"
             conn.execute(
                 """UPDATE agent_inbox SET status=?, analysis_status=?, analysis_label=?, analysis_reason=?
                    WHERE peer_id=? AND message_id=? AND analysis_status='processing'""",

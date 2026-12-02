@@ -50,7 +50,8 @@ class AgentTaskStore:
 
     @staticmethod
     def enqueue_manual_question(conn, owner_user_id: int, source_message_id: int, question: str,
-                                chat_id: int, response_message_id: int) -> str:
+                                chat_id: int, response_message_id: int,
+                                scope_peer_id: int | None = None) -> str:
         existing_id = AgentTaskStore.find_by_source_message(conn, owner_user_id, source_message_id)
         if existing_id:
             return existing_id
@@ -65,11 +66,12 @@ class AgentTaskStore:
         metadata = json.dumps({"question": question[:3000]}, ensure_ascii=False, separators=(",", ":"))
         conn.execute(
             """INSERT INTO agent_tasks
-               (id, owner_user_id, source_message_id, task_type, metadata_json, status, next_attempt_at,
+               (id, owner_user_id, source_message_id, task_type, scope_peer_id, metadata_json, status, next_attempt_at,
                 result_chat_id, result_message_id, created_at, updated_at)
-               VALUES (?, ?, ?, 'manual_question', ?, 'queued', ?, ?, ?, ?, ?)
+               VALUES (?, ?, ?, 'manual_question', ?, ?, 'queued', ?, ?, ?, ?, ?)
                ON CONFLICT(owner_user_id, source_message_id) DO NOTHING""",
-            (task_id, int(owner_user_id), int(source_message_id), metadata, now,
+            (task_id, int(owner_user_id), int(source_message_id),
+             int(scope_peer_id) if scope_peer_id is not None else None, metadata, now,
              int(chat_id), int(response_message_id), now, now),
         )
         existing_id = AgentTaskStore.find_by_source_message(conn, owner_user_id, source_message_id)

@@ -214,6 +214,7 @@ class SecretaryService:
         self.agent_confirm_action_handler = agent_confirm_action_handler
         self.agent_reject_action_handler = agent_reject_action_handler
         self.agent_waiting_for_question = False
+        self.agent_question_scope_peer: int | None = None
         self.agent_backfill_waiting_peer: int | None = None
         self.agent_emergency_stopped = False
         self.agent_task_worker: asyncio.Task | None = None
@@ -701,27 +702,78 @@ class SecretaryService:
             digest_enabled = await asyncio.to_thread(AgentSessionStore.scheduled_summaries_enabled)
             request_budget_enabled = await asyncio.to_thread(AgentSessionStore.request_budget_enabled)
             budget_label = "вкл" if request_budget_enabled else "выкл"
-            status = ("Личные задачи доступны. Мониторинг, автоанализ, память, ответы, реакции и архив настраиваются отдельно для каждой группы. "
-                      f"Автосводки: {'вкл' if digest_enabled else 'выкл'}.\n"
-                      f"Внутренний лимит запросов: {budget_label} (5/час; до 30/сутки: 20 автоматических и 10 ручных).\n"
-                      f"Автоматические режимы изначально выключены; ответы и реакции дополнительно закрыты глобальными Render-флагами.\n{archive_status}")
+            status = ("Личный агент · выбери раздел кнопками ниже.\n"
+                      f"Автосводки: {'вкл' if digest_enabled else 'выкл'} · лимит запросов: {budget_label} · {archive_status}")
             rows = [
-                [{"text": "📝 Новая задача", "callback_data": "agent:new"}],
-                [{"text": "👥 Выбранные группы", "callback_data": "agent:groups"}],
-                [{"text": "📋 Задачи", "callback_data": "agent:tasks"}],
-                [{"text": f"🗓 Автосводки: {'выкл' if digest_enabled else 'вкл'}",
-                  "callback_data": "agent:digest_toggle"}],
-                [{"text": f"⏱ Лимит запросов: {'выключить' if request_budget_enabled else 'включить'}",
+                [{"text": "📝 Новая задача", "callback_data": "agent:new"},
+                 {"text": "👥 Группы", "callback_data": "agent:groups"}],
+                [{"text": "📋 Задачи", "callback_data": "agent:tasks"},
+                 {"text": "📚 Архив", "callback_data": "agent:archive"}],
+                [{"text": "🧠 Память и действия", "callback_data": "agent:memory"},
+                 {"text": "❔ HELP", "callback_data": "agent:help"}],
+                [{"text": f"🗓 Сводки: {'вкл' if digest_enabled else 'выкл'}",
+                  "callback_data": "agent:digest_toggle"},
+                 {"text": f"⏱ Лимит: {'выключить' if request_budget_enabled else 'включить'}",
                   "callback_data": "agent:request_budget_toggle"}],
-                [{"text": "📚 Архив", "callback_data": "agent:archive"}],
-                [{"text": "🧠 Память и действия", "callback_data": "agent:memory"}],
-                [{"text": "❔ Как это работает", "callback_data": "agent:help"}],
                 [{"text": "🧹 Данные и Telegram-сессия", "callback_data": "agent:data"}],
-                [{"text": "🏠 Меню", "callback_data": "hist:menu"}],
+                [{"text": "🏠 Главное меню", "callback_data": "hist:menu"}],
             ]
         stop_label = "▶️ Возобновить агента" if self.agent_emergency_stopped else "🛑 Аварийно остановить агента"
         rows.append([{"text": stop_label, "callback_data": "agent:stop"}])
         await self._render_control_panel(chat_id, f"🤖 Secretary Agent\n\n{status}", rows, message_id)
+
+    async def _agent_question_group_picker(self, chat_id: int, message_id: int | None, page: int = 0):
+        groups = await self.agent_groups_handler() if self.agent_groups_handler else []
+        selected = [item for item in groups if item[2]]
+        if not selected:
+            await self._render_control_panel(chat_id, "Сначала выбери группы для агента.", [
+                [{"text": "👥 Выбрать группы", "callback_data": "agent:groups"}],
+                [{"text": "⬅️ Агент", "callback_data": "agent:menu"}],
+            ], message_id)
+            return
+        page_size = 8
+        pages = max(1, (len(selected) + page_size - 1) // page_size)
+        page = max(0, min(int(page), pages - 1))
+        rows: list[list[dict[str, str]]] = []
+        visible = selected[page * page_size:(page + 1) * page_size]
+        for index in range(0, len(visible), 2):
+            rows.append([{"text": f"📌 {item[1][:32]}",
+                          "callback_data": f"agent:new_scope:{int(item[0])}"}
+                         for item in visible[index:index + 2]])
+        navigation = []
+        if page:
+            navigation.append({"text": "⬅️", "callback_data": f"agent:new_page:{page - 1}"})
+        if page + 1 < pages:
+            navigation.append({"text": "➡️", "callback_data": f"agent:new_page:{page + 1}"})
+        if navigation:
+            rows.append(navigation)
+        rows.append([{"text": "🌐 Все выбранные группы", "callback_data": "agent:new_scope:all"}])
+        rows.append([{"text": "Отмена", "callback_data": "agent:menu"}])
+        await self._render_control_panel(
+            chat_id,
+            f"Где искать? Выбери одну группу — так агент сделает меньше запросов.\nСтраница {page + 1}/{pages}.",
+            rows, message_id,
+        )
+
+    async def _agent_help(self, chat_id: int, message_id: int | None = None):
+        text = (
+            "Коротко о кнопках\n\n"
+            "• Новая задача — вопрос по одной выбранной группе или по всем подключённым.\n"
+            "• Группы — подключить чаты и отдельно включить мониторинг.\n"
+            "• Мониторинг нужен для фоновых режимов. Автоанализ разбирает новые сообщения; автопамять сохраняет факты и решения.\n"
+            "• Автоответ пишет в группу от твоего аккаунта. Реакции ставятся на новые сообщения (💩💊💀🤮); нужны мониторинг и AGENT_ALLOW_REACTIONS=1.\n"
+            "• Архив: выкл. / важное / всё. «Важное» копирует конкретные факты и срочное; обсуждения идут в сводку. «Всё» копирует каждое сообщение.\n"
+            "• Загрузить историю — копирует старые сообщения в архив без AI-анализа.\n"
+            "• Автосводки — дневные итоги сообщений с меткой DIGEST.\n"
+            "• Память и действия — заметки и подтверждение предложенных ответов/реакций; без подтверждения ручное действие не отправляется.\n"
+            "• Данные и Telegram-сессия — удалить архивные данные или отозвать доступ аккаунта.\n\n"
+            "Для большого периода выбери конкретную группу и задай короткий вопрос. Агент ограничивает число чтений, чтобы задача не зациклилась."
+        )
+        await self._render_control_panel(chat_id, text, [
+            [{"text": "📝 Новая задача", "callback_data": "agent:new"},
+             {"text": "👥 Группы", "callback_data": "agent:groups"}],
+            [{"text": "⬅️ Агент", "callback_data": "agent:menu"}],
+        ], message_id)
 
     async def _agent_groups_page(self, chat_id: int, message_id: int | None, page: int = 0):
         """Compact, paginated group picker. Per-group switches live on a detail screen."""
@@ -794,7 +846,8 @@ class SecretaryService:
                   "Сначала подключи её через Агент → Архив, затем выбери режим архивации.")
         await self._render_control_panel(chat_id, status, rows, message_id)
 
-    async def _run_agent_question(self, chat_id: int, question: str, source_message_id: int):
+    async def _run_agent_question(self, chat_id: int, question: str, source_message_id: int,
+                                  scope_peer_id: int | None = None):
         question = question.strip()
         if not question or len(question) > 3000:
             await self._api("sendMessage", {"chat_id": chat_id, "text": "Вопрос должен содержать от 1 до 3000 символов."})
@@ -809,9 +862,13 @@ class SecretaryService:
             ))
             if existing_id:
                 return
-            progress = await self._api("sendMessage", {"chat_id": chat_id, "text": "Задача создана. Получаю историю выбранных групп…"})
+            target = "выбранной группы" if scope_peer_id is not None else "всех выбранных групп"
+            progress = await self._api("sendMessage", {
+                "chat_id": chat_id, "text": f"Задача создана. Читаю {target}; при необходимости попрошу сузить запрос…",
+            })
             task_id = await self._db(lambda conn: AgentTaskStore.enqueue_manual_question(
                 conn, self.owner_id, source_message_id, question, chat_id, int(progress["message_id"]),
+                scope_peer_id=scope_peer_id,
             ))
             await self._api("editMessageReplyMarkup", {
                 "chat_id": chat_id,
@@ -850,7 +907,9 @@ class SecretaryService:
                                   "Массовый AI-анализ не запускался.")
                     else:
                         question = str(metadata.get("question") or "")
-                        answer = await self.agent_question_handler(question, task_id=task_id)
+                        answer = await self.agent_question_handler(
+                            question, task_id=task_id, scope_peer_id=task.get("scope_peer_id"),
+                        )
                     completed = await self._db(lambda conn: AgentTaskStore.complete(conn, task_id, lease_token))
                     if completed:
                         await self._api("editMessageText", {
@@ -1392,15 +1451,26 @@ class SecretaryService:
                 return
             if action == "menu":
                 self.agent_waiting_for_question = False
+                self.agent_question_scope_peer = None
                 await self._agent_menu(chat_id, message_id)
             elif action == "new":
                 if self._agent_preflight_message():
                     await self._agent_menu(chat_id, message_id)
                 else:
-                    self.agent_waiting_for_question = True
-                    await self._render_control_panel(chat_id,
-                        "Отправь обычным сообщением вопрос по выбранным группам.\n\nНапример: «Что вчера обсуждали про релиз?»",
-                        [[{"text": "Отмена", "callback_data": "agent:cancel"}]], message_id)
+                    self.agent_waiting_for_question = False
+                    await self._agent_question_group_picker(chat_id, message_id)
+            elif action == "new_page" and len(parts) == 3:
+                await self._agent_question_group_picker(chat_id, message_id, int(parts[2]))
+            elif action == "new_scope" and len(parts) == 3:
+                self.agent_question_scope_peer = None if parts[2] == "all" else int(parts[2])
+                self.agent_waiting_for_question = True
+                groups = await self.agent_groups_handler() if self.agent_groups_handler else []
+                chosen = next((item[1] for item in groups
+                               if self.agent_question_scope_peer is not None and int(item[0]) == self.agent_question_scope_peer), None)
+                target = f"«{chosen}»" if chosen else "все подключённые группы"
+                await self._render_control_panel(chat_id,
+                    f"Выбрано: {target}. Напиши короткий вопрос. Например: «Что обсуждали за последний час?»",
+                    [[{"text": "Отмена", "callback_data": "agent:cancel"}]], message_id)
             elif action == "digest_toggle":
                 if self._agent_preflight_message():
                     await self._agent_menu(chat_id, message_id)
@@ -1613,19 +1683,7 @@ class SecretaryService:
                     "Добавить долговременную заметку:\n/agentremember <group|user|topic|general> <ключ> | <текст>\n\nНастроить важные тебе темы:\n/agentinterests <список тем>\n\nПример:\n/agentremember general default | Проект развёрнут в одном сервисе UtilBot.\n/agentinterests SIWC, Telegram, UtilBot\n\nРучные ответы и реакции требуют подтверждения владельца. Автоматические ответы и реакции включаются отдельно в настройках выбранной группы; обновление памяти хранится в приватном архиве.",
                     [[{"text": "⬅️ Агент", "callback_data": "agent:menu"}]], message_id)
             elif action == "help":
-                await self._render_control_panel(chat_id,
-                    "Кнопки Secretary Agent\n\n"
-                    "📝 Новая задача — задать вопрос по выбранным группам вручную.\n"
-                    "👥 Выбранные группы — разрешить агенту использовать группу; ⚙️ открывает её настройки.\n"
-                    "👁 Мониторинг — замечать новые сообщения. Для реакций, автоответов и архивации он обязателен.\n"
-                    "💩💊💀🤮 Реакции — ставить по одной реакции на каждое новое сообщение после включения; нужны мониторинг и Render-флаг AGENT_ALLOW_REACTIONS=1.\n"
-                    "📚 Архив — сначала подключить отдельную приватную группу, куда аккаунт может писать; затем выбрать режим для источников: важное или всё.\n"
-                    "⏳ Загрузить историю — вручную скопировать ограниченную историю в архив; живые режимы не включает.\n"
-                    "🧠 Автоанализ — анализировать новые сообщения; 💬 Автоответ — разрешить агенту отвечать самостоятельно; 📚 Автопамять — сохранять выбранные факты в архив.\n"
-                    "🗓 Автосводки — ежедневная сводка для групп с включённым автоанализом.\n"
-                    "🧹 Данные и Telegram-сессия — очистка данных группы, всех данных или отзыв сессии.\n"
-                    "🛑 Аварийная остановка — остановить фоновые действия агента. Все автоматические режимы изначально выключены.",
-                    [[{"text": "⬅️ Агент", "callback_data": "agent:menu"}]], message_id)
+                await self._agent_help(chat_id, message_id)
             elif action == "data":
                 groups = await self.agent_groups_handler() if self.agent_groups_handler else []
                 rows = [[{"text": f"🧹 {title[:42]}", "callback_data": f"agent:data_group_confirm:{int(peer_id)}"}]
@@ -1724,6 +1782,7 @@ class SecretaryService:
                         [[{"text": "🤖 Агент", "callback_data": "agent:menu"}]], message_id)
             elif action == "cancel":
                 self.agent_waiting_for_question = False
+                self.agent_question_scope_peer = None
                 if len(parts) == 3 and message_id:
                     task_id = parts[2]
                     cancelled = await self._db(lambda conn: AgentTaskStore.cancel(conn, task_id, self.owner_id))
@@ -1864,6 +1923,7 @@ class SecretaryService:
             question = text.partition(" ")[2].strip()
             if question:
                 self.agent_waiting_for_question = False
+                self.agent_question_scope_peer = None
                 await self._run_agent_question(chat_id, question, int(message.get("message_id") or 0))
             else:
                 await self._agent_menu(chat_id)
@@ -1888,7 +1948,9 @@ class SecretaryService:
             return
         if self.agent_waiting_for_question and not text.startswith("/"):
             self.agent_waiting_for_question = False
-            await self._run_agent_question(chat_id, text, int(message.get("message_id") or 0))
+            scope_peer_id = self.agent_question_scope_peer
+            self.agent_question_scope_peer = None
+            await self._run_agent_question(chat_id, text, int(message.get("message_id") or 0), scope_peer_id)
             return
         if command in {"/chats", "💬 выбрать чат"}:
             await self._show_chats(chat_id)

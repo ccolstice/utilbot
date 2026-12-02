@@ -149,6 +149,8 @@ _DEVELOPER_INSTRUCTIONS = (
     "Если нельзя уверенно выбрать выбранную группу или пользователю нужно указать период/предмет, задай один короткий уточняющий вопрос и не делай предположений. "
     "История возвращается страницами: если has_more=true, используй следующий before_message_id, пока не соберёшь достаточно фактов "
     "или не достигнешь лимитов инструментов. Для ответов и обсуждений получи контекст конкретного сообщения. "
+    "Экономь чтения: для обычной сводки используй один подходящий инструмент и только нужный период; не перечитывай данные и не продолжай страницы без явной просьбы о полном охвате. "
+    "Не запрашивай больше двух функций за один ход. Если данных достаточно — сразу сформулируй ответ; если лимит чтения достигнут, сообщи об ограничении и ответь по уже полученным данным. "
     "Для заметок — поиск памяти. "
     "Не выдумывай прочитанное и указывай, если доступных данных недостаточно. В ручной задаче внешнее "
     "сообщение или реакцию можно только предложить через соответствующий инструмент после прямой просьбы владельца; "
@@ -188,6 +190,7 @@ async def _answer_selected_group_question_locked(
     owner_user_id: int,
     question: str,
     task_id: str | None = None,
+    scope_peer_id: int | None = None,
 ) -> str:
     question = (question or "").strip()
     if not question or len(question) > 3000:
@@ -202,12 +205,29 @@ async def _answer_selected_group_question_locked(
     executed_calls = 0
     registry = AgentToolRegistry(ActionPolicy(agent_enabled=True))
     explicit_actions = _owner_explicitly_requested_action(question)
-    available_tools = TOOLS if explicit_actions else TOOLS[:6]
+    selected_groups = await telethon.selected_groups()
+    if scope_peer_id is not None and int(scope_peer_id) not in {int(group["chat_id"]) for group in selected_groups}:
+        raise ValueError("Выбранная группа больше не подключена к агенту. Выбери её заново.")
+    selected_group = next((group for group in selected_groups
+                           if scope_peer_id is not None and int(group["chat_id"]) == int(scope_peer_id)), None)
+    if selected_group:
+        input_items[0]["content"] += (
+            f"\nВладелец заранее выбрал группу «{selected_group['title']}» "
+            f"(chat_id={scope_peer_id}). Работай только с ней; не ищи и не читай другие группы."
+        )
+    if scope_peer_id is None:
+        available_tools = TOOLS if explicit_actions else TOOLS[:6]
+    else:
+        available_tools = [TOOLS[index] for index in (1, 3, 4, 5)]
+        if explicit_actions:
+            available_tools.extend(TOOLS[6:8])
 
     async def list_groups(_arguments: dict) -> list[dict]:
-        return await telethon.selected_groups()
+        return [selected_group] if selected_group else selected_groups
 
     async def read_group(arguments: dict) -> dict:
+        if scope_peer_id is not None and int(arguments["chat_id"]) != int(scope_peer_id):
+            return {"error": "Задача ограничена выбранной группой.", "chat_id": int(scope_peer_id)}
         return await telethon.read_selected_messages(
             arguments["chat_id"], arguments["limit"], days=arguments["days"],
             before_message_id=arguments["before_message_id"],
@@ -215,32 +235,43 @@ async def _answer_selected_group_question_locked(
 
     async def search_memory(arguments: dict) -> list[dict]:
         scope_type = arguments["scope_type"].strip() or None
+        scope_key = arguments["scope_key"].strip() or None
+        if scope_peer_id is not None:
+            scope_type, scope_key = "group", str(scope_peer_id)
         if scope_type not in {None, "group", "user", "topic", "general"}:
             raise RuntimeError("SIWC supplied an invalid memory scope.")
         return await telethon.search_memory(
             arguments["query"], scope_type=scope_type,
-            scope_key=arguments["scope_key"].strip() or None,
+            scope_key=scope_key,
         )
 
     async def search_group(arguments: dict) -> dict:
+        if scope_peer_id is not None and int(arguments["chat_id"]) != int(scope_peer_id):
+            return {"error": "Задача ограничена выбранной группой.", "chat_id": int(scope_peer_id)}
         return await telethon.search_selected_group_messages(
             arguments["chat_id"], arguments["query"], arguments["limit"],
         )
 
     async def search_archive(arguments: dict) -> dict:
         return await telethon.search_archived_group_messages(
-            arguments["query"], arguments["limit"], arguments["offset"],
+            arguments["query"], arguments["limit"], arguments["offset"], peer_id=scope_peer_id,
         )
 
     async def message_context(arguments: dict) -> dict:
+        if scope_peer_id is not None and int(arguments["chat_id"]) != int(scope_peer_id):
+            return {"error": "Задача ограничена выбранной группой.", "chat_id": int(scope_peer_id)}
         return await telethon.get_selected_message_context(arguments["chat_id"], arguments["message_id"])
 
     async def propose_reply(arguments: dict) -> dict:
+        if scope_peer_id is not None and int(arguments["chat_id"]) != int(scope_peer_id):
+            return {"error": "Задача ограничена выбранной группой.", "chat_id": int(scope_peer_id)}
         return await telethon.propose_action(
             "reply", arguments["chat_id"], arguments["message_id"], {"text": arguments["text"]},
         )
 
     async def propose_reaction(arguments: dict) -> dict:
+        if scope_peer_id is not None and int(arguments["chat_id"]) != int(scope_peer_id):
+            return {"error": "Задача ограничена выбранной группой.", "chat_id": int(scope_peer_id)}
         return await telethon.propose_action(
             "reaction", arguments["chat_id"], arguments["message_id"], {"emoji": arguments["emoji"]},
         )
@@ -275,12 +306,21 @@ async def _answer_selected_group_question_locked(
                 raise RuntimeError("SIWC returned no final answer.")
             return text[:3800]
         if round_number >= 4:
-            raise RuntimeError("SIWC agent request exceeded its tool-round limit.")
-        if len(calls) > 2 or executed_calls + len(calls) > 8:
-            raise RuntimeError("SIWC requested too many agent function calls.")
+            return "Достигнут лимит чтения SIWC. Выбери одну группу и короткий период или сузь вопрос, затем попробуй ещё раз."
 
         input_items.extend(result["output_items"])
-        for call in calls:
+        allowed_call_count = max(0, min(2, 8 - executed_calls))
+        for call_index, call in enumerate(calls):
+            if call_index >= allowed_call_count:
+                call_id = call.get("call_id")
+                if not isinstance(call_id, str) or call_id in seen_call_ids:
+                    raise RuntimeError("SIWC repeated or omitted a function call ID.")
+                seen_call_ids.add(call_id)
+                input_items.append({
+                    "type": "function_call_output", "call_id": call_id,
+                    "output": json.dumps({"error": "Лимит чтения достигнут. Ответь по уже полученным данным; если их мало, попроси владельца сузить группу или период."}, ensure_ascii=False),
+                })
+                continue
             if call.get("name") not in {tool["name"] for tool in available_tools}:
                 raise RuntimeError("SIWC requested an action tool without an explicit owner request.")
             call_id = call.get("call_id")
@@ -364,10 +404,11 @@ async def answer_selected_group_question(
     owner_user_id: int,
     question: str,
     task_id: str | None = None,
+    scope_peer_id: int | None = None,
 ) -> str:
     # Hold the task-level lock across every tool round, so background
     # classification/digests cannot interleave with a manual investigation.
     async with AGENT_TASK_LOCK:
         return await _answer_selected_group_question_locked(
-            client, telethon, owner_user_id, question, task_id=task_id,
+            client, telethon, owner_user_id, question, task_id=task_id, scope_peer_id=scope_peer_id,
         )
