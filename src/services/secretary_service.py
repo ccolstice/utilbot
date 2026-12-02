@@ -710,12 +710,84 @@ class SecretaryService:
                   "callback_data": "agent:digest_toggle"}],
                 [{"text": "📚 Архив", "callback_data": "agent:archive"}],
                 [{"text": "🧠 Память и действия", "callback_data": "agent:memory"}],
+                [{"text": "❔ Как это работает", "callback_data": "agent:help"}],
                 [{"text": "🧹 Данные и Telegram-сессия", "callback_data": "agent:data"}],
                 [{"text": "🏠 Меню", "callback_data": "hist:menu"}],
             ]
         stop_label = "▶️ Возобновить агента" if self.agent_emergency_stopped else "🛑 Аварийно остановить агента"
         rows.append([{"text": stop_label, "callback_data": "agent:stop"}])
         await self._render_control_panel(chat_id, f"🤖 Secretary Agent\n\n{status}", rows, message_id)
+
+    async def _agent_groups_page(self, chat_id: int, message_id: int | None, page: int = 0):
+        """Compact, paginated group picker. Per-group switches live on a detail screen."""
+        groups = await self.agent_groups_handler() if self.agent_groups_handler else []
+        page_size = 10
+        page_count = max(1, (len(groups) + page_size - 1) // page_size)
+        page = max(0, min(int(page), page_count - 1))
+        rows: list[list[dict[str, str]]] = []
+        for peer_id, title, selected, _monitoring in groups[page * page_size:(page + 1) * page_size]:
+            row = [{"text": f"{'✅' if selected else '▫️'} {title[:32]}",
+                    "callback_data": f"agent:group:{peer_id}:{page}"}]
+            if selected:
+                row.append({"text": "⚙️", "callback_data": f"agent:group_settings:{peer_id}:{page}"})
+            rows.append(row)
+        navigation = []
+        if page > 0:
+            navigation.append({"text": "⬅️", "callback_data": f"agent:groups_page:{page - 1}"})
+        if (page + 1) * page_size < len(groups):
+            navigation.append({"text": "➡️", "callback_data": f"agent:groups_page:{page + 1}"})
+        if navigation:
+            rows.append(navigation)
+        rows.append([{"text": "⬅️ Агент", "callback_data": "agent:menu"}])
+        body = (f"Группы · страница {page + 1}/{page_count}\n"
+                "Нажми название, чтобы добавить или убрать группу. ⚙️ открывает её режимы.\n"
+                "Мониторинг, архивирование, ответы и реакции настраиваются отдельно.")
+        await self._render_control_panel(chat_id, body, rows, message_id)
+
+    async def _agent_group_settings(self, chat_id: int, message_id: int | None,
+                                    peer_id: int, page: int = 0):
+        groups = await self.agent_groups_handler() if self.agent_groups_handler else []
+        group = next((item for item in groups if int(item[0]) == int(peer_id)), None)
+        if not group or not group[2]:
+            await self._agent_groups_page(chat_id, message_id, page)
+            return
+        _, title, _selected, monitoring = group
+        modes = await self.agent_group_action_modes_handler() if self.agent_group_action_modes_handler else {}
+        actions = modes.get(int(peer_id), {})
+        archive_modes = await self.agent_archive_modes_handler() if self.agent_archive_modes_handler else {}
+        archive_mode = archive_modes.get(int(peer_id), "none")
+        archive_config = await self.agent_archive_config_handler() if self.agent_archive_config_handler else None
+        reaction_status = await asyncio.to_thread(AgentSessionStore.reaction_status_summary, int(peer_id))
+        mode_label = {"none": "выкл", "important": "важное", "all": "всё"}.get(archive_mode, "выкл")
+        rows = [
+            [{"text": f"👁 Мониторинг: {'вкл' if monitoring else 'выкл'}",
+              "callback_data": f"agent:monitor:{peer_id}:{page}"}],
+            [{"text": f"🧠 Автоанализ: {'вкл' if actions.get('auto_analysis') else 'выкл'}",
+              "callback_data": f"agent:auto_analysis:{peer_id}:{page}"}],
+            [{"text": f"📚 Автопамять: {'вкл' if actions.get('auto_memory') else 'выкл'}",
+              "callback_data": f"agent:auto_memory:{peer_id}:{page}"}],
+            [{"text": f"💬 Автоответ: {'вкл' if actions.get('auto_reply') else 'выкл'}",
+              "callback_data": f"agent:auto_reply:{peer_id}:{page}"}],
+            [{"text": f"💩💊💀🤮 Реакции: {'вкл' if actions.get('auto_reactions') else 'выкл'}",
+              "callback_data": f"agent:auto_reactions:{peer_id}:{page}"}],
+            [{"text": f"📚 Режим архива: {mode_label}",
+              "callback_data": f"agent:archive_mode:{peer_id}:{page}"}],
+        ]
+        if archive_config:
+            rows.append([{"text": "⏳ Загрузить историю",
+                          "callback_data": f"agent:backfill:{peer_id}:{page}"}])
+        else:
+            rows.append([{"text": "➕ Подключить архивную группу", "callback_data": "agent:archive"}])
+        rows.append([{"text": "⬅️ К группам", "callback_data": f"agent:groups_page:{page}"}])
+        monitor_note = ("Мониторинг включён." if monitoring else
+                        "Мониторинг выключен; при выключении фоновые режимы сбрасываются. Включи мониторинг, затем нужные режимы.")
+        status = (f"⚙️ {title}\n\n{monitor_note} Автоответ и реакции работают только при включённом мониторинге.\n"
+                  f"Глобальные реакции в Render: {'разрешены' if self.settings.agent_allow_reactions else 'выключены (AGENT_ALLOW_REACTIONS=1 нужен для включения)'}.\n"
+                  f"Состояние реакций: в очереди {reaction_status.get('queued', 0)}, отправлено {reaction_status.get('sent', 0)}, "
+                  f"ошибка/неясный результат {reaction_status.get('failed', 0) + reaction_status.get('uncertain', 0)}.\n"
+                  f"Архивная группа: {archive_config['archive_title'] if archive_config else 'не подключена'}. "
+                  "Сначала подключи её через Агент → Архив, затем выбери режим архивации.")
+        await self._render_control_panel(chat_id, status, rows, message_id)
 
     async def _run_agent_question(self, chat_id: int, question: str, source_message_id: int):
         question = question.strip()
@@ -1356,96 +1428,37 @@ class SecretaryService:
                     "Задача возвращена в очередь." if retried else "Эту задачу уже нельзя повторить.",
                     [[{"text": "📋 Задачи", "callback_data": "agent:tasks"},
                       {"text": "🤖 Агент", "callback_data": "agent:menu"}]], message_id)
-            elif action in {"groups", "group", "monitor", "auto_analysis", "auto_memory", "auto_reply", "auto_reactions", "archive_mode", "backfill", "backfill_custom", "backfill_days", "backfill_run", "archive", "archive_set", "archive_clear", "memory"} and self._agent_preflight_message():
+            elif action in {"groups", "groups_page", "group", "group_settings", "monitor", "auto_analysis", "auto_memory", "auto_reply", "auto_reactions", "archive_mode", "backfill", "backfill_custom", "backfill_days", "backfill_run", "archive", "archive_page", "archive_set", "archive_clear", "memory"} and self._agent_preflight_message():
                 await self._agent_menu(chat_id, message_id)
             elif action == "groups" and self.agent_groups_handler:
                 self.agent_backfill_waiting_peer = None
                 try:
-                    groups = await self.agent_groups_handler()
+                    await self._agent_groups_page(chat_id, message_id, 0)
                 except Exception as exc:
                     logger.warning("Secretary Agent group list failed (%s)", type(exc).__name__)
                     await self._render_control_panel(chat_id, "Не удалось загрузить список групп. Проверь подключение Telegram-аккаунта.",
                         [[{"text": "⬅️ Агент", "callback_data": "agent:menu"}]], message_id)
-                else:
-                    archive_modes = await self.agent_archive_modes_handler() if self.agent_archive_modes_handler else {}
-                    action_modes = await self.agent_group_action_modes_handler() if self.agent_group_action_modes_handler else {}
-                    archive_config = await self.agent_archive_config_handler() if self.agent_archive_config_handler else None
-                    rows = []
-                    for chat_id_value, title, selected, monitoring in groups[:30]:
-                        rows.append([{"text": f"{'✅' if selected else '▫️'} {title[:44]}",
-                                      "callback_data": f"agent:group:{chat_id_value}"}])
-                        if selected:
-                            rows.append([{"text": f"👁 Мониторинг: {'вкл' if monitoring else 'выкл'}",
-                                          "callback_data": f"agent:monitor:{chat_id_value}"}])
-                            modes = action_modes.get(int(chat_id_value), {})
-                            rows.append([{"text": f"🧠 Автоанализ: {'вкл' if modes.get('auto_analysis') else 'выкл'}",
-                                          "callback_data": f"agent:auto_analysis:{chat_id_value}"}])
-                            rows.append([{"text": f"📚 Обновлять память: {'вкл' if modes.get('auto_memory') else 'выкл'}",
-                                          "callback_data": f"agent:auto_memory:{chat_id_value}"}])
-                            rows.append([{"text": f"💬 Автоответ: {'вкл' if modes.get('auto_reply') else 'выкл'}",
-                                          "callback_data": f"agent:auto_reply:{chat_id_value}"},
-                                         {"text": f"💩💊💀🤮 Реакции на каждое сообщение: {'вкл' if modes.get('auto_reactions') else 'выкл'}",
-                                          "callback_data": f"agent:auto_reactions:{chat_id_value}"}])
-                            mode = archive_modes.get(int(chat_id_value), "none")
-                            mode_label = {"none": "выкл", "important": "важное", "all": "всё"}.get(mode, "выкл")
-                            rows.append([{"text": f"📚 Архив: {mode_label}",
-                                          "callback_data": f"agent:archive_mode:{chat_id_value}"}])
-                            if archive_config:
-                                rows.append([{"text": "⏳ Загрузить историю",
-                                              "callback_data": f"agent:backfill:{chat_id_value}"}])
-                    rows.append([{"text": "⬅️ Агент", "callback_data": "agent:menu"}])
-                    body = "Выбери группы, к которым агенту разрешено обращаться в ручных задачах.\n" \
-                           "Для самостоятельных ответов и реакций включи мониторинг, затем отдельные переключатели группы. Автоответы ограничены частотой; на каждое новое сообщение ставится одна реакция из пула 💩 💊 💀 🤮. Начальная загрузка архива не включает эти режимы."
-                    await self._render_control_panel(chat_id, body, rows, message_id)
-            elif action == "group" and len(parts) == 3 and self.agent_group_toggle_handler:
+            elif action == "groups_page" and len(parts) == 3:
+                await self._agent_groups_page(chat_id, message_id, int(parts[2]))
+            elif action == "group_settings" and len(parts) in {3, 4}:
+                await self._agent_group_settings(chat_id, message_id, int(parts[2]), int(parts[3]) if len(parts) == 4 else 0)
+            elif action == "group" and len(parts) in {3, 4} and self.agent_group_toggle_handler:
                 try:
                     await self.agent_group_toggle_handler(int(parts[2]))
-                    groups = await self.agent_groups_handler()
-                    archive_modes = await self.agent_archive_modes_handler() if self.agent_archive_modes_handler else {}
-                    action_modes = await self.agent_group_action_modes_handler() if self.agent_group_action_modes_handler else {}
-                    archive_config = await self.agent_archive_config_handler() if self.agent_archive_config_handler else None
-                    rows = []
-                    for chat_id_value, title, selected, monitoring in groups[:30]:
-                        rows.append([{"text": f"{'✅' if selected else '▫️'} {title[:44]}",
-                                      "callback_data": f"agent:group:{chat_id_value}"}])
-                        if selected:
-                            rows.append([{"text": f"👁 Мониторинг: {'вкл' if monitoring else 'выкл'}",
-                                          "callback_data": f"agent:monitor:{chat_id_value}"}])
-                            modes = action_modes.get(int(chat_id_value), {})
-                            rows.append([{"text": f"🧠 Автоанализ: {'вкл' if modes.get('auto_analysis') else 'выкл'}",
-                                          "callback_data": f"agent:auto_analysis:{chat_id_value}"}])
-                            rows.append([{"text": f"📚 Обновлять память: {'вкл' if modes.get('auto_memory') else 'выкл'}",
-                                          "callback_data": f"agent:auto_memory:{chat_id_value}"}])
-                            rows.append([{"text": f"💬 Автоответ: {'вкл' if modes.get('auto_reply') else 'выкл'}",
-                                          "callback_data": f"agent:auto_reply:{chat_id_value}"},
-                                         {"text": f"💩💊💀🤮 Реакции на каждое сообщение: {'вкл' if modes.get('auto_reactions') else 'выкл'}",
-                                          "callback_data": f"agent:auto_reactions:{chat_id_value}"}])
-                            mode = archive_modes.get(int(chat_id_value), "none")
-                            mode_label = {"none": "выкл", "important": "важное", "all": "всё"}.get(mode, "выкл")
-                            rows.append([{"text": f"📚 Архив: {mode_label}",
-                                          "callback_data": f"agent:archive_mode:{chat_id_value}"}])
-                            if archive_config:
-                                rows.append([{"text": "⏳ Загрузить историю",
-                                              "callback_data": f"agent:backfill:{chat_id_value}"}])
-                    rows.append([{"text": "⬅️ Агент", "callback_data": "agent:menu"}])
-                    await self._render_control_panel(chat_id,
-                        "Выбор группы изменён; фоновые режимы отдельно. Загрузка истории вручную не включает AI-анализ.", rows, message_id)
+                    await self._agent_groups_page(chat_id, message_id, int(parts[3]) if len(parts) == 4 else 0)
                 except Exception as exc:
                     logger.warning("Secretary Agent group selection failed (%s)", type(exc).__name__)
-                    await self._render_control_panel(chat_id, "Не удалось изменить список. Обнови меню агента.",
+                    await self._render_control_panel(chat_id, f"Не удалось изменить список: {str(exc)[:250]}",
                         [[{"text": "👥 Повторить", "callback_data": "agent:groups"}]], message_id)
-            elif action == "monitor" and len(parts) == 3 and self.agent_monitor_toggle_handler:
+            elif action == "monitor" and len(parts) in {3, 4} and self.agent_monitor_toggle_handler:
                 try:
                     enabled = await self.agent_monitor_toggle_handler(int(parts[2]))
-                    await self._render_control_panel(chat_id,
-                        f"Мониторинг {'включён' if enabled else 'выключен'}. Сохраняются только ID и метаданные новых сообщений.",
-                        [[{"text": "👥 Группы", "callback_data": "agent:groups"}],
-                         [{"text": "⬅️ Агент", "callback_data": "agent:menu"}]], message_id)
+                    await self._agent_group_settings(chat_id, message_id, int(parts[2]), int(parts[3]) if len(parts) == 4 else 0)
                 except Exception as exc:
                     logger.warning("Secretary Agent monitor toggle failed (%s)", type(exc).__name__)
-                    await self._render_control_panel(chat_id, "Не удалось изменить настройку мониторинга.",
+                    await self._render_control_panel(chat_id, f"Не удалось изменить мониторинг: {str(exc)[:250]}",
                         [[{"text": "👥 Повторить", "callback_data": "agent:groups"}]], message_id)
-            elif action in {"auto_analysis", "auto_memory", "auto_reply", "auto_reactions"} and len(parts) == 3 and self.agent_group_action_toggle_handler:
+            elif action in {"auto_analysis", "auto_memory", "auto_reply", "auto_reactions"} and len(parts) in {3, 4} and self.agent_group_action_toggle_handler:
                 try:
                     enabled = await self.agent_group_action_toggle_handler(
                         int(parts[2]), {"auto_analysis": "analysis", "auto_memory": "memory", "auto_reply": "reply",
@@ -1460,15 +1473,13 @@ class SecretaryService:
                         "auto_reply": " Бот сам решает, когда ответ уместен; не более 5 ответов в сутки и минимум 10 минут между ними.",
                         "auto_reactions": " На каждое новое сообщение после включения ставится одна реакция из пула 💩 💊 💀 🤮; старые сообщения не обрабатываются.",
                     }[action]
-                    await self._render_control_panel(chat_id,
-                        f"{title} {'включены' if enabled else 'выключены'} для этой группы.{extra}",
-                        [[{"text": "👥 Группы", "callback_data": "agent:groups"},
-                          {"text": "⬅️ Агент", "callback_data": "agent:menu"}]], message_id)
+                    await self._agent_group_settings(chat_id, message_id, int(parts[2]), int(parts[3]) if len(parts) == 4 else 0)
                 except Exception as exc:
                     logger.warning("Secretary Agent group action toggle failed (%s)", type(exc).__name__)
-                    await self._render_control_panel(chat_id, f"Не удалось включить режим: {str(exc)[:300]}",
-                        [[{"text": "👥 Повторить", "callback_data": "agent:groups"}]], message_id)
-            elif action == "archive_mode" and len(parts) == 3 and self.agent_archive_mode_set_handler:
+                    await self._render_control_panel(chat_id, f"Не включено: {str(exc)[:300]}",
+                        [[{"text": "⚙️ Настройки группы", "callback_data": f"agent:group_settings:{parts[2]}:{parts[3] if len(parts) == 4 else 0}"},
+                          {"text": "⬅️ Группы", "callback_data": "agent:groups"}]], message_id)
+            elif action == "archive_mode" and len(parts) in {3, 4} and self.agent_archive_mode_set_handler:
                 try:
                     modes = await self.agent_archive_modes_handler() if self.agent_archive_modes_handler else {}
                     current = modes.get(int(parts[2]), "none")
@@ -1476,42 +1487,42 @@ class SecretaryService:
                     await self.agent_archive_mode_set_handler(int(parts[2]), next_mode)
                     label = {"important": "только полезные (классификация ИИ)",
                              "all": "все новые сообщения", "none": "выключен"}[next_mode]
-                    await self._render_control_panel(chat_id,
-                        f"Режим архивации: {label}. Для новых сообщений включи мониторинг группы и настрой приватный архив. Защищённое содержимое не копируется.",
-                        [[{"text": "👥 Группы", "callback_data": "agent:groups"}],
-                         [{"text": "⬅️ Агент", "callback_data": "agent:menu"}]], message_id)
+                    await self._agent_group_settings(chat_id, message_id, int(parts[2]), int(parts[3]) if len(parts) == 4 else 0)
                 except Exception as exc:
                     logger.warning("Secretary Agent archive mode update failed (%s)", type(exc).__name__)
-                    await self._render_control_panel(chat_id, "Не удалось изменить режим архива.",
-                        [[{"text": "👥 Повторить", "callback_data": "agent:groups"}]], message_id)
-            elif action == "backfill" and len(parts) == 3:
+                    await self._render_control_panel(chat_id, f"Не удалось изменить режим архива: {str(exc)[:300]}",
+                        [[{"text": "📚 Подключить архив", "callback_data": "agent:archive"},
+                          {"text": "⚙️ Настройки группы", "callback_data": f"agent:group_settings:{parts[2]}:{parts[3] if len(parts) == 4 else 0}"}]], message_id)
+            elif action == "backfill" and len(parts) in {3, 4}:
                 peer_id = int(parts[2])
+                page = int(parts[3]) if len(parts) == 4 else 0
                 rows = [
-                    [{"text": "24 часа", "callback_data": f"agent:backfill_days:{peer_id}:1"}],
-                    [{"text": "7 дней", "callback_data": f"agent:backfill_days:{peer_id}:7"}],
-                    [{"text": "30 дней", "callback_data": f"agent:backfill_days:{peer_id}:30"}],
-                    [{"text": "Другой период", "callback_data": f"agent:backfill_custom:{peer_id}"}],
-                    [{"text": "Отмена", "callback_data": "agent:groups"}],
+                    [{"text": "24 часа", "callback_data": f"agent:backfill_days:{peer_id}:1:{page}"}],
+                    [{"text": "7 дней", "callback_data": f"agent:backfill_days:{peer_id}:7:{page}"}],
+                    [{"text": "30 дней", "callback_data": f"agent:backfill_days:{peer_id}:30:{page}"}],
+                    [{"text": "Другой период", "callback_data": f"agent:backfill_custom:{peer_id}:{page}"}],
+                    [{"text": "Отмена", "callback_data": f"agent:group_settings:{peer_id}:{page}"}],
                 ]
                 await self._render_control_panel(chat_id,
                     "Выбери период. Загрузка только сохраняет найденные сообщения в Telegram-архив; AI-анализ истории не запускается.",
                     rows, message_id)
-            elif action == "backfill_custom" and len(parts) == 3:
+            elif action == "backfill_custom" and len(parts) in {3, 4}:
                 self.agent_backfill_waiting_peer = int(parts[2])
                 await self._render_control_panel(chat_id,
                     "Отправь число дней от 1 до 30. После этого выберешь лимит сообщений.",
-                    [[{"text": "Отмена", "callback_data": "agent:groups"}]], message_id)
-            elif action == "backfill_days" and len(parts) == 4:
+                    [[{"text": "Отмена", "callback_data": f"agent:group_settings:{parts[2]}:{parts[3] if len(parts) == 4 else 0}"}]], message_id)
+            elif action == "backfill_days" and len(parts) in {4, 5}:
                 peer_id, days = int(parts[2]), int(parts[3])
+                page = int(parts[4]) if len(parts) == 5 else 0
                 if not 1 <= days <= 30:
                     raise ValueError("Invalid archive period.")
-                rows = [[{"text": f"До {limit} сообщений", "callback_data": f"agent:backfill_run:{peer_id}:{days}:{limit}"}]
+                rows = [[{"text": f"До {limit} сообщений", "callback_data": f"agent:backfill_run:{peer_id}:{days}:{limit}:{page}"}]
                         for limit in (100, 500, 1000, 3000)]
-                rows.append([{"text": "⬅️ Период", "callback_data": f"agent:backfill:{peer_id}"}])
+                rows.append([{"text": "⬅️ Период", "callback_data": f"agent:backfill:{peer_id}:{page}"}])
                 await self._render_control_panel(chat_id,
                     f"Период: {days} дн. Выбери максимальное число сообщений. Работа выполняется последовательно.",
                     rows, message_id)
-            elif action == "backfill_run" and len(parts) == 5:
+            elif action == "backfill_run" and len(parts) in {5, 6}:
                 progress = None
                 try:
                     peer_id, days, limit = int(parts[2]), int(parts[3]), int(parts[4])
@@ -1539,26 +1550,57 @@ class SecretaryService:
                     else:
                         await self._render_control_panel(chat_id, "Не удалось поставить загрузку истории в очередь.",
                             [[{"text": "👥 Группы", "callback_data": "agent:groups"}]], message_id)
-            elif action == "archive" and self.agent_archive_groups_handler:
+            elif action in {"archive", "archive_page"} and self.agent_archive_groups_handler:
                 try:
                     candidates = await self.agent_archive_groups_handler()
                     config = await self.agent_archive_config_handler() if self.agent_archive_config_handler else None
-                    rows = [[{"text": f"📚 {title[:44]}", "callback_data": f"agent:archive_set:{peer_id}"}]
-                            for peer_id, title in candidates[:30]]
+                    page = int(parts[2]) if action == "archive_page" and len(parts) == 3 else 0
+                    page_size = 10
+                    page_count = max(1, (len(candidates) + page_size - 1) // page_size)
+                    page = max(0, min(page, page_count - 1))
+                    rows = [[{"text": f"📚 {title[:40]}", "callback_data": f"agent:archive_set:{peer_id}"}]
+                            for peer_id, title in candidates[page * page_size:(page + 1) * page_size]]
+                    navigation = []
+                    if page > 0:
+                        navigation.append({"text": "⬅️", "callback_data": f"agent:archive_page:{page - 1}"})
+                    if (page + 1) * page_size < len(candidates):
+                        navigation.append({"text": "➡️", "callback_data": f"agent:archive_page:{page + 1}"})
+                    if navigation:
+                        rows.append(navigation)
                     if config:
                         rows.append([{"text": "Отключить архив", "callback_data": "agent:archive_clear"}])
+                    elif not candidates:
+                        rows.append([{"text": "↻ Обновить список", "callback_data": "agent:archive"}])
                     rows.append([{"text": "⬅️ Агент", "callback_data": "agent:menu"}])
-                    body = "Выбери приватную группу для архива. Я отправлю туда одно проверочное сообщение и сохраню ID группы."
+                    body = (f"Приватная группа для архива · страница {page + 1}/{page_count}.\n"
+                            "Выбери группу, куда твой Telegram-аккаунт может отправлять сообщения. "
+                            "Бот сначала отправит туда проверочное сообщение.")
+                    if not candidates:
+                        body += "\nСписок пуст: создай приватную группу, добавь туда свой аккаунт и напиши в ней любое сообщение, затем обнови список."
                     if config:
                         body += f"\n\nСейчас подключён: {config['archive_title']}"
                     await self._render_control_panel(chat_id, body, rows, message_id)
                 except Exception as exc:
                     logger.warning("Secretary Agent archive candidates failed (%s)", type(exc).__name__)
-                    await self._render_control_panel(chat_id, "Не удалось получить группы для архива.",
+                    await self._render_control_panel(chat_id, f"Не удалось получить группы для архива: {str(exc)[:250]}",
                         [[{"text": "⬅️ Агент", "callback_data": "agent:menu"}]], message_id)
             elif action == "memory":
                 await self._render_control_panel(chat_id,
                     "Добавить долговременную заметку:\n/agentremember <group|user|topic|general> <ключ> | <текст>\n\nНастроить важные тебе темы:\n/agentinterests <список тем>\n\nПример:\n/agentremember general default | Проект развёрнут в одном сервисе UtilBot.\n/agentinterests SIWC, Telegram, UtilBot\n\nРучные ответы и реакции требуют подтверждения владельца. Автоматические ответы и реакции включаются отдельно в настройках выбранной группы; обновление памяти хранится в приватном архиве.",
+                    [[{"text": "⬅️ Агент", "callback_data": "agent:menu"}]], message_id)
+            elif action == "help":
+                await self._render_control_panel(chat_id,
+                    "Кнопки Secretary Agent\n\n"
+                    "📝 Новая задача — задать вопрос по выбранным группам вручную.\n"
+                    "👥 Выбранные группы — разрешить агенту использовать группу; ⚙️ открывает её настройки.\n"
+                    "👁 Мониторинг — замечать новые сообщения. Для реакций, автоответов и архивации он обязателен.\n"
+                    "💩💊💀🤮 Реакции — ставить по одной реакции на каждое новое сообщение после включения; нужны мониторинг и Render-флаг AGENT_ALLOW_REACTIONS=1.\n"
+                    "📚 Архив — сначала подключить отдельную приватную группу, куда аккаунт может писать; затем выбрать режим для источников: важное или всё.\n"
+                    "⏳ Загрузить историю — вручную скопировать ограниченную историю в архив; живые режимы не включает.\n"
+                    "🧠 Автоанализ — анализировать новые сообщения; 💬 Автоответ — разрешить агенту отвечать самостоятельно; 📚 Автопамять — сохранять выбранные факты в архив.\n"
+                    "🗓 Автосводки — ежедневная сводка для групп с включённым автоанализом.\n"
+                    "🧹 Данные и Telegram-сессия — очистка данных группы, всех данных или отзыв сессии.\n"
+                    "🛑 Аварийная остановка — остановить фоновые действия агента. Все автоматические режимы изначально выключены.",
                     [[{"text": "⬅️ Агент", "callback_data": "agent:menu"}]], message_id)
             elif action == "data":
                 groups = await self.agent_groups_handler() if self.agent_groups_handler else []
@@ -1644,7 +1686,7 @@ class SecretaryService:
                 except Exception as exc:
                     logger.warning("Secretary Agent archive configure failed (%s)", type(exc).__name__)
                     await self._render_control_panel(chat_id,
-                        "Не удалось подключить архив. Убедись, что Telegram-аккаунт состоит в этой группе и может отправлять сообщения.",
+                        f"Не удалось подключить архив: {str(exc)[:300]}",
                         [[{"text": "📚 Выбрать другую группу", "callback_data": "agent:archive"}]], message_id)
             elif action == "archive_clear" and self.agent_archive_clear_handler:
                 try:

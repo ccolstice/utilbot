@@ -400,14 +400,24 @@ class AgentSessionStore:
                 (int(owner_user_id), int(chat_id)),
             ).fetchone()
             enabled = not bool(row["monitor_enabled"] if row else 0)
-            conn.execute(
-                "UPDATE agent_groups SET monitor_enabled=?, updated_at=? WHERE owner_user_id=? AND peer_id=?",
-                (1 if enabled else 0, now, int(owner_user_id), int(chat_id)),
-            )
             if not enabled:
+                # Background modes cannot run without message monitoring. Turn
+                # them off together so the UI never reports an active reaction
+                # or reply mode that is silently unable to receive messages.
+                conn.execute(
+                    """UPDATE agent_groups SET monitor_enabled=0, auto_analysis=0,
+                       auto_reply=0, auto_reactions=0, auto_memory=0, updated_at=?
+                       WHERE owner_user_id=? AND peer_id=?""",
+                    (now, int(owner_user_id), int(chat_id)),
+                )
                 conn.execute(
                     "UPDATE agent_inbox SET reaction_status='off' WHERE peer_id=? AND reaction_status='queued'",
                     (int(chat_id),),
+                )
+            else:
+                conn.execute(
+                    "UPDATE agent_groups SET monitor_enabled=1, updated_at=? WHERE owner_user_id=? AND peer_id=?",
+                    (now, int(owner_user_id), int(chat_id)),
                 )
             conn.commit()
             return enabled
@@ -577,6 +587,18 @@ class AgentSessionStore:
                     result.append(key)
             conn.commit()
             return result
+        finally:
+            conn.close()
+
+    @staticmethod
+    def reaction_status_summary(peer_id: int) -> dict[str, int]:
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT reaction_status, COUNT(*) AS count FROM agent_inbox "
+                "WHERE peer_id=? GROUP BY reaction_status", (int(peer_id),),
+            ).fetchall()
+            return {str(row["reaction_status"]): int(row["count"]) for row in rows}
         finally:
             conn.close()
 

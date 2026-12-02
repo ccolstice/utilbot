@@ -341,7 +341,10 @@ class TelethonReadonlyPoc:
             self._dialogs[marked_id] = entity
             title = (dialog.name or f"Группа {marked_id}").strip()
             groups.append((marked_id, title[:48]))
-        return groups[:30]
+        # Keep all groups from the dialog window. The Secretary UI paginates
+        # this list; truncating here made older/private archive groups
+        # impossible to select.
+        return groups
 
     async def recent_messages(self, group_id: int) -> tuple[str, list[dict[str, Any]]]:
         client = await self._client_or_create()
@@ -889,7 +892,8 @@ class TelethonReadonlyPoc:
                     )
                 else:
                     await asyncio.to_thread(AgentSessionStore.finish_reaction, peer_id, message_id, "uncertain")
-                logger.warning("Automatic reaction failed (%s)", type(exc).__name__)
+                logger.warning("Automatic reaction failed peer_id=%s message_id=%s error=%s",
+                               peer_id, message_id, type(exc).__name__)
 
     async def process_daily_digest(self, owner_id: int) -> None:
         await self._require_agent_active()
