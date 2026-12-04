@@ -1482,13 +1482,13 @@ class TelethonReadonlyPoc:
         if group_id not in selected_ids:
             raise PermissionError("Group is not in the owner's selected list.")
 
+        client = await self._client_for_feature("analysis")
         account_dialogs = self._dialogs_for(client)
         entity = account_dialogs.get(group_id)
         if entity is None:
             await self.list_groups()
             entity = account_dialogs.get(group_id)
         if entity is None:
-            client = await self._client_for_feature("analysis")
             if not client.is_connected():
                 await client.connect()
             try:
@@ -1497,7 +1497,6 @@ class TelethonReadonlyPoc:
                 raise ValueError("Selected group is no longer accessible from this Telegram account.") from exc
             account_dialogs[group_id] = entity
 
-        client = await self._client_for_feature("analysis")
         if not await self._ensure_owner_session(client):
             raise RuntimeError("Telegram account is not authorized.")
         result = await read_history_page(
