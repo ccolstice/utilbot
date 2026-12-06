@@ -59,7 +59,6 @@ class TelethonReadonlyPoc:
     QR_REFRESH_SECONDS = 20
     MESSAGE_WAIT_SECONDS = 120
     ARCHIVE_MEDIA_MAX_BYTES = 15 * 1024 * 1024
-    ARCHIVE_MEDIA_DAILY_BYTES = 32 * 1024 * 1024
 
     def __init__(self, settings: Settings, notification_sender=None):
         self._settings = settings
@@ -765,25 +764,6 @@ class TelethonReadonlyPoc:
                             search_text=body, source_date=message.date.astimezone(timezone.utc).isoformat() if message.date else None,
                         )
                         return {"status": "copied", "archive_message_id": int(result.id), "media_status": media_status}
-                    media_size = int(media_size)
-                    reserved = await asyncio.to_thread(
-                        AgentSessionStore.reserve_archive_media_bytes,
-                        owner_id, media_size, self.ARCHIVE_MEDIA_DAILY_BYTES,
-                    )
-                    if not reserved:
-                        media_status = "daily_budget_exhausted"
-                        logger.warning(
-                            "Agent archive media daily budget exhausted owner_id=%s peer_id=%s message_id=%s size_bytes=%s",
-                            owner_id, peer_id, message_id, media_size,
-                        )
-                        result = await client.send_message(archive_entity, caption, link_preview=False,
-                                                          formatting_entities=marker_entities)
-                        await asyncio.to_thread(
-                            AgentArchiveStore.set_copy_status, int(peer_id), int(message_id), "copied",
-                            archive_message_id=int(result.id), media_status=media_status,
-                            search_text=body, source_date=message.date.astimezone(timezone.utc).isoformat() if message.date else None,
-                        )
-                        return {"status": "copied", "archive_message_id": int(result.id), "media_status": media_status}
                     fd, temp_path = tempfile.mkstemp(prefix="agent-archive-")
                     os.close(fd)
                     downloaded = await client.download_media(message, file=temp_path)
@@ -796,24 +776,16 @@ class TelethonReadonlyPoc:
                         result = await client.send_message(archive_entity, caption, link_preview=False,
                                                           formatting_entities=marker_entities)
                     else:
-                        actual_size = os.path.getsize(downloaded)
-                        if actual_size > media_size and not await asyncio.to_thread(
-                            AgentSessionStore.reserve_archive_media_bytes,
-                            owner_id, actual_size - media_size, self.ARCHIVE_MEDIA_DAILY_BYTES,
-                        ):
-                            media_status = "daily_budget_exhausted"
-                            logger.warning(
-                                "Agent archive media exceeded reserved daily budget owner_id=%s peer_id=%s message_id=%s size_bytes=%s",
-                                owner_id, peer_id, message_id, actual_size,
-                            )
-                            result = await client.send_message(archive_entity, caption, link_preview=False,
-                                                              formatting_entities=marker_entities)
-                        else:
-                            media_status = "copied"
-                            result = await client.send_file(
-                                archive_entity, downloaded, caption=caption[:1024],
-                                formatting_entities=marker_entities,
-                            )
+                        media_status = "copied"
+                        media_bytes = os.path.getsize(downloaded)
+                        result = await client.send_file(
+                            archive_entity, downloaded, caption=caption[:1024],
+                            formatting_entities=marker_entities,
+                        )
+                        logger.info(
+                            "Agent archive media transfer complete download_bytes=%s upload_bytes=%s",
+                            media_bytes, media_bytes,
+                        )
                 else:
                     result = await client.send_message(archive_entity, caption, link_preview=False,
                                                        formatting_entities=marker_entities)
@@ -1751,6 +1723,7 @@ class TelethonReadonlyPoc:
         monitored_ids: set[int] = set()
         pending_metadata: deque[tuple[int, dict[str, Any]]] = deque(maxlen=1000)
         catchup_remaining: dict[int, int] = {}
+        catchup_last_run: dict[int, float] = {}
         monitor_wakeup = asyncio.Event()
         dropped_metadata = 0
         owner_id = self._settings.secretary_owner_user_id
@@ -1773,6 +1746,7 @@ class TelethonReadonlyPoc:
                 if not desired_ids:
                     pending_metadata.clear()
                     catchup_remaining.clear()
+                    catchup_last_run.clear()
                     if handler_client and handler:
                         handler_client.remove_event_handler(handler)
                         handler_client = None
@@ -1875,6 +1849,9 @@ class TelethonReadonlyPoc:
                     await asyncio.wait_for(monitor_wakeup.wait(), timeout=30)
                 except asyncio.TimeoutError:
                     pass
+                # Let a short burst of group messages form one SIWC batch
+                # instead of sending a separate request for every event.
+                await asyncio.sleep(3)
                 monitor_wakeup.clear()
                 if pending_metadata:
                     batches: dict[int, list[dict[str, Any]]] = {}
@@ -1894,7 +1871,12 @@ class TelethonReadonlyPoc:
                 for peer_id in list(catchup_remaining):
                     if peer_id not in desired_ids:
                         catchup_remaining.pop(peer_id, None)
+                        catchup_last_run.pop(peer_id, None)
                         continue
+                    loop_time = asyncio.get_running_loop().time()
+                    if loop_time - catchup_last_run.get(peer_id, 0.0) < 30:
+                        continue
+                    catchup_last_run[peer_id] = loop_time
                     try:
                         account_dialogs = self._dialogs_for(client)
                         entity = account_dialogs.get(peer_id) or await client.get_entity(peer_id)
@@ -1925,23 +1907,16 @@ class TelethonReadonlyPoc:
                         if recovered:
                             await asyncio.to_thread(
                                 AgentSessionStore.record_incoming_batch, owner_id, peer_id, recovered,
-                                queue_automatic_actions=False,
                             )
                         if scanned_max > checkpoint:
                             await asyncio.to_thread(
                                 AgentSessionStore.advance_group_cursor, owner_id, peer_id, scanned_max,
                             )
-                        if scanned >= page_limit:
-                            # Bound each reconnect/overflow recovery to one page
-                            # per group; skip older backlog instead of draining
-                            # an unlimited history in a tight worker loop.
-                            latest = await client.get_messages(entity, limit=1)
-                            if latest:
-                                scanned_max = max(scanned_max, int(latest[0].id))
-                                await asyncio.to_thread(
-                                    AgentSessionStore.advance_group_cursor, owner_id, peer_id, scanned_max,
-                                )
-                        catchup_remaining.pop(peer_id, None)
+                        if scanned < page_limit:
+                            catchup_remaining.pop(peer_id, None)
+                            catchup_last_run.pop(peer_id, None)
+                        else:
+                            catchup_remaining[peer_id] = 500
                     except Exception as exc:
                         logger.warning("Agent monitor catch-up failed (%s)", type(exc).__name__)
                 if dropped_metadata:
