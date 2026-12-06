@@ -183,6 +183,7 @@ class SecretaryService:
         self.active_mutes: dict[tuple[str, int], float] = {}
         self.scheduler_task: asyncio.Task | None = None
         self.scheduler_wakeup = asyncio.Event()
+        self.agent_task_wakeup = asyncio.Event()
         self.chat_write_times: dict[tuple[str, int], float] = {}
         self.ai_modes: dict[tuple[str, int], str | None] = {}
         self.ai_reply_locks: dict[tuple[str, int], asyncio.Lock] = {}
@@ -848,6 +849,7 @@ class SecretaryService:
                 conn, self.owner_id, source_message_id, question, chat_id, int(progress["message_id"]),
                 scope_peer_id=scope_peer_id,
             ))
+            self.agent_task_wakeup.set()
             await self._api("editMessageReplyMarkup", {
                 "chat_id": chat_id,
                 "message_id": int(progress["message_id"]),
@@ -859,14 +861,20 @@ class SecretaryService:
                 "text": "Не удалось поставить задачу в очередь. Возможно, уже есть 10 незавершённых задач."})
 
     async def _agent_task_worker_loop(self):
+        consecutive_errors = 0
         while True:
             try:
                 if self._agent_preflight_message():
                     await asyncio.sleep(5)
                     continue
+                self.agent_task_wakeup.clear()
                 task = await self._db(AgentTaskStore.claim_next)
+                consecutive_errors = 0
                 if not task:
-                    await asyncio.sleep(2)
+                    try:
+                        await asyncio.wait_for(self.agent_task_wakeup.wait(), timeout=30)
+                    except asyncio.TimeoutError:
+                        pass
                     continue
                 task_id = str(task["id"])
                 lease_token = str(task["lease_token"])
@@ -956,8 +964,10 @@ class SecretaryService:
             except asyncio.CancelledError:
                 raise
             except Exception:
+                consecutive_errors += 1
+                delay = min(60, 3 * (2 ** min(consecutive_errors - 1, 5)))
                 logger.exception("Secretary Agent task worker iteration failed")
-                await asyncio.sleep(3)
+                await asyncio.sleep(delay)
 
     @staticmethod
     def _sender_name(sender: dict[str, Any]) -> str:
@@ -1496,6 +1506,8 @@ class SecretaryService:
                 await self._render_control_panel(chat_id, "\n".join(lines)[:3800], rows, message_id)
             elif action == "retry" and len(parts) == 3:
                 retried = await self._db(lambda conn: AgentTaskStore.retry_failed(conn, parts[2], self.owner_id))
+                if retried:
+                    self.agent_task_wakeup.set()
                 await self._render_control_panel(chat_id,
                     "Задача возвращена в очередь." if retried else "Эту задачу уже нельзя повторить.",
                     [[{"text": "📋 Задачи", "callback_data": "agent:tasks"},
@@ -1607,6 +1619,7 @@ class SecretaryService:
                     task_id = await self._db(lambda conn: AgentTaskStore.enqueue_archive_backfill(
                         conn, self.owner_id, peer_id, days, limit, chat_id, int(progress["message_id"]),
                     ))
+                    self.agent_task_wakeup.set()
                     await self._api("editMessageReplyMarkup", {
                         "chat_id": chat_id, "message_id": int(progress["message_id"]),
                         "reply_markup": {"inline_keyboard": [[{"text": "Отменить", "callback_data": f"agent:cancel:{task_id}"}]]},
