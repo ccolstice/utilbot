@@ -25,7 +25,7 @@ class AgentClient:
     MAX_RESPONSE_BYTES = 768 * 1024
 
     def __init__(self, url: str, token: str, *, timeout_seconds: float = 240,
-                 request_budget_enabled: bool | None = False):
+                 request_budget_enabled: bool | None = None):
         self.url = url.strip()
         self.token = token.strip()
         self.timeout_seconds = timeout_seconds
