@@ -571,6 +571,21 @@ def init_db():
     _ensure_column(conn, "agent_groups", "auto_memory INTEGER NOT NULL DEFAULT 0")
     _ensure_column(conn, "agent_inbox", "reaction_status TEXT NOT NULL DEFAULT 'off'")
     _ensure_column(conn, "agent_inbox", "reaction_next_at REAL")
+    # The monitor polls these queues every few seconds. Without status-leading
+    # indexes, each poll scans the entire inbox table and quickly exhausts
+    # Turso's rows-read quota even when there is no queued work.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agent_inbox_analysis_queue "
+        "ON agent_inbox(analysis_status, received_at, peer_id, message_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agent_inbox_reaction_queue "
+        "ON agent_inbox(reaction_status, received_at, peer_id, message_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agent_inbox_received "
+        "ON agent_inbox(received_at)"
+    )
     _ensure_column(conn, "agent_actions", "owner_user_id INTEGER NOT NULL DEFAULT 0")
     _ensure_column(conn, "agent_actions", "payload_json TEXT NOT NULL DEFAULT '{}'")
     _ensure_column(conn, "agent_actions", "expires_at REAL")

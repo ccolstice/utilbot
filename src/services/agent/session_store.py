@@ -14,6 +14,8 @@ from src.db.database import get_connection
 
 _SESSION_AAD = b"utilbot-agent-telegram-session:v1"
 _INBOX_MAX_ROWS = 5000
+_INBOX_TRIM_CHECK_INTERVAL_SECONDS = 60
+_last_inbox_trim_check = 0.0
 AGENT_ACCOUNT_LIMIT = 10
 AGENT_ACCOUNT_FEATURES = {
     "monitor", "reactions", "archive", "analysis", "replies", "memory",
@@ -73,6 +75,11 @@ def decrypt_session(envelope: str, encoded_key: str) -> str:
 
 def _trim_agent_inbox(conn) -> None:
     """Trim only terminal inbox rows; preserve work that may still need recovery."""
+    global _last_inbox_trim_check
+    now = time.monotonic()
+    if now - _last_inbox_trim_check < _INBOX_TRIM_CHECK_INTERVAL_SECONDS:
+        return
+    _last_inbox_trim_check = now
     count_row = conn.execute("SELECT COUNT(*) AS row_count FROM agent_inbox").fetchone()
     excess = max(0, int(count_row["row_count"] or 0) - _INBOX_MAX_ROWS)
     if not excess:
