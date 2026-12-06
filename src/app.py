@@ -1917,11 +1917,14 @@ async def rss_add_url_handler(message: Message, state: FSMContext):
         await render_menu_panel(message, "Пришли полный URL, начинающийся с https:// или http://", reply_markup=back_keyboard("menu:rss"))
         return
     try:
-        title, entries = await RSSService.fetch(url)
+        title, entries, transfer = await RSSService.fetch(url)
         if not entries:
             await render_menu_panel(message, "Не нашёл публикации в ленте. Проверь ссылку — нужны RSS или Atom XML.", reply_markup=back_keyboard("menu:rss"))
             return
-        feed = RSSService.add(message.from_user.id, url, title, entries[0]["guid"])
+        feed = RSSService.add(
+            message.from_user.id, url, title, entries[0]["guid"],
+            etag=transfer["etag"], last_modified=transfer["last_modified"],
+        )
     except Exception:
         logging.exception("Could not add RSS feed %s", url)
         await render_menu_panel(message, "Не смог прочитать эту ленту. Проверь ссылку и попробуй ещё раз.", reply_markup=back_keyboard("menu:rss"))
@@ -4076,7 +4079,19 @@ async def rss_feed_worker():
         try:
             for feed in RSSService.get_all():
                 try:
-                    _, entries = await RSSService.fetch(feed["url"])
+                    _, entries, transfer = await RSSService.fetch(
+                        feed["url"], etag=feed["etag"], last_modified=feed["last_modified"],
+                    )
+                    logging.info(
+                        "RSS feed poll feed_id=%s not_modified=%s response_bytes=%s",
+                        feed["id"], transfer["not_modified"], transfer["response_bytes"],
+                    )
+                    if transfer["not_modified"]:
+                        continue
+                    await asyncio.to_thread(
+                        RSSService.set_validators, int(feed["id"]),
+                        etag=transfer["etag"], last_modified=transfer["last_modified"],
+                    )
                     RSSService.store_new_entries(int(feed["id"]), int(feed["user_id"]), entries)
                     for entry in RSSService.pending_notifications(int(feed["id"]), int(feed["user_id"])):
                         clean_summary = re.sub(r"<[^>]+>", " ", entry["summary"] or "")

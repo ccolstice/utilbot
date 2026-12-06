@@ -334,6 +334,8 @@ def init_db():
         url TEXT NOT NULL,
         title TEXT,
         latest_guid TEXT,
+        etag TEXT,
+        last_modified TEXT,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         UNIQUE(user_id, url)
     );
@@ -616,6 +618,8 @@ def init_db():
     _ensure_column(conn, "vault_items", "processing_started_at TIMESTAMP DEFAULT NULL")
     _ensure_column(conn, "vault_items", "processing_completed_at TIMESTAMP DEFAULT NULL")
     _ensure_column(conn, "rss_entries", "notified INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "rss_feeds", "etag TEXT")
+    _ensure_column(conn, "rss_feeds", "last_modified TEXT")
     _ensure_column(conn, "vault_items", "sender_name TEXT")
     _ensure_column(conn, "vault_items", "sender_username TEXT")
     _ensure_column(conn, "vault_items", "is_forwarded INTEGER NOT NULL DEFAULT 0")

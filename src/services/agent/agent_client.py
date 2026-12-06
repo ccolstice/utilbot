@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import asyncio
+import logging
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -10,6 +11,7 @@ from src.services.agent.budget import AgentBudgetExceeded, AgentRequestBudget
 from src.services.agent.session_store import AgentSessionStore
 
 _GLOBAL_AGENT_REQUEST_LOCK = asyncio.Lock()
+logger = logging.getLogger(__name__)
 
 
 class AgentEndpointError(RuntimeError):
@@ -68,6 +70,7 @@ class AgentClient:
             "tools": tools,
             "reasoning_effort": reasoning_effort,
         }
+        request_bytes = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         timeout = aiohttp.ClientTimeout(total=self.timeout_seconds, connect=15)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.post(
@@ -79,6 +82,10 @@ class AgentClient:
                 if response.content_length is not None and response.content_length > self.MAX_RESPONSE_BYTES:
                     raise RuntimeError("C.C.earch returned an oversized agent response.")
                 raw = await response.content.read(self.MAX_RESPONSE_BYTES + 1)
+                logger.info(
+                    "Secretary Agent endpoint transfer request_kind=%s request_bytes=%s response_bytes=%s status=%s",
+                    request_kind, request_bytes, len(raw), response.status,
+                )
                 if len(raw) > self.MAX_RESPONSE_BYTES:
                     raise RuntimeError("C.C.earch returned an oversized agent response.")
                 content_type = (response.headers.get("Content-Type") or "missing").split(";", 1)[0].strip().lower()
