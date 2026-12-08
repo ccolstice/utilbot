@@ -536,6 +536,28 @@ class AgentSessionStore:
             conn.close()
 
     @staticmethod
+    def reserve_archive_media_bytes(owner_user_id: int, amount: int, daily_limit: int) -> bool:
+        """Atomically reserve today's automatic archive upload allowance."""
+        amount, daily_limit = int(amount), int(daily_limit)
+        if amount <= 0 or daily_limit <= 0 or amount > daily_limit:
+            return False
+        key = f"agent_archive_media_bytes:{int(owner_user_id)}:{datetime.now(timezone.utc).date().isoformat()}"
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                """INSERT INTO agent_settings(key, value, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET
+                     value=CAST(agent_settings.value AS INTEGER)+?, updated_at=excluded.updated_at
+                   WHERE CAST(agent_settings.value AS INTEGER)+? <= ?
+                   RETURNING value""",
+                (key, str(amount), time.time(), amount, amount, daily_limit),
+            ).fetchone()
+            conn.commit()
+            return row is not None
+        finally:
+            conn.close()
+
+    @staticmethod
     def set_request_budget_enabled(enabled: bool) -> bool:
         conn = get_connection()
         try:
@@ -916,7 +938,8 @@ class AgentSessionStore:
 
     @staticmethod
     def record_incoming_batch(owner_user_id: int, peer_id: int, messages: list[dict], *,
-                              advance_cursor: bool = True) -> None:
+                              advance_cursor: bool = True,
+                              queue_automatic_actions: bool = True) -> None:
         if not messages:
             return
         conn = get_connection()
@@ -930,9 +953,9 @@ class AgentSessionStore:
                 return
             now = time.time()
             max_message_id = 0
-            inbox_status = "archive_pending" if str(monitored["archive_mode"] or "none") == "all" else "observed"
-            analysis_status = "queued" if bool(monitored["auto_analysis"]) or bool(monitored["auto_reply"]) or bool(monitored["auto_memory"]) or str(monitored["archive_mode"] or "none") == "important" else "idle"
-            reaction_status = "queued" if bool(monitored["auto_reactions"]) else "off"
+            inbox_status = "archive_pending" if queue_automatic_actions and str(monitored["archive_mode"] or "none") == "all" else "observed"
+            analysis_status = "queued" if queue_automatic_actions and (bool(monitored["auto_analysis"]) or bool(monitored["auto_reply"]) or bool(monitored["auto_memory"]) or str(monitored["archive_mode"] or "none") == "important") else "idle"
+            reaction_status = "queued" if queue_automatic_actions and bool(monitored["auto_reactions"]) else "off"
             for item in messages:
                 message_id = int(item["message_id"])
                 max_message_id = max(max_message_id, message_id)
