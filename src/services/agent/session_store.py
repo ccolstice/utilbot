@@ -388,7 +388,7 @@ class AgentSessionStore:
         try:
             conn.execute(
                 "UPDATE agent_groups SET monitor_enabled=0, auto_analysis=0, auto_archive=0, "
-                "archive_mode='none', auto_reply=0, auto_reactions=0, auto_memory=0, updated_at=? "
+                "archive_mode='none', auto_reactions=0, auto_memory=0, updated_at=? "
                 "WHERE owner_user_id=? AND peer_id=?",
                 (time.time(), int(owner_user_id), int(peer_id)),
             )
@@ -409,7 +409,7 @@ class AgentSessionStore:
         try:
             conn.execute(
                 "UPDATE agent_groups SET monitor_enabled=0, auto_analysis=0, auto_archive=0, "
-                "archive_mode='none', auto_reply=0, auto_reactions=0, auto_memory=0, updated_at=? "
+                "archive_mode='none', auto_reactions=0, auto_memory=0, updated_at=? "
                 "WHERE owner_user_id=?",
                 (time.time(), int(owner_user_id)),
             )
@@ -788,7 +788,7 @@ class AgentSessionStore:
                 )
                 conn.execute(
                     """UPDATE agent_groups SET enabled=0, monitor_enabled=0,
-                       auto_analysis=0, auto_archive=0, archive_mode='none', auto_reply=0,
+                       auto_analysis=0, auto_archive=0, archive_mode='none',
                        auto_reactions=0, auto_memory=0, updated_at=?
                        WHERE owner_user_id=? AND peer_id=?""",
                     (time.time(), int(owner_user_id), int(chat_id)),
@@ -853,7 +853,7 @@ class AgentSessionStore:
                 # or reply mode that is silently unable to receive messages.
                 conn.execute(
                     """UPDATE agent_groups SET monitor_enabled=0, auto_analysis=0,
-                       auto_reply=0, auto_reactions=0, auto_memory=0, updated_at=?
+                       auto_reactions=0, auto_memory=0, updated_at=?
                        WHERE owner_user_id=? AND peer_id=?""",
                     (now, int(owner_user_id), int(chat_id)),
                 )
@@ -955,18 +955,17 @@ class AgentSessionStore:
         conn = get_connection()
         try:
             rows = conn.execute(
-                "SELECT peer_id, auto_analysis, auto_reply, auto_memory FROM agent_groups WHERE owner_user_id=? AND enabled=1",
+                "SELECT peer_id, auto_analysis, auto_memory FROM agent_groups WHERE owner_user_id=? AND enabled=1",
                 (int(owner_user_id),),
             ).fetchall()
             return {int(row["peer_id"]): {"auto_analysis": bool(row["auto_analysis"]),
-                    "auto_reply": bool(row["auto_reply"]),
                     "auto_memory": bool(row["auto_memory"])} for row in rows}
         finally:
             conn.close()
 
     @staticmethod
     def toggle_group_action(owner_user_id: int, chat_id: int, action: str) -> bool:
-        column = {"analysis": "auto_analysis", "reply": "auto_reply", "memory": "auto_memory"}.get(action)
+        column = {"analysis": "auto_analysis", "memory": "auto_memory"}.get(action)
         if not column:
             raise ValueError("Invalid automatic group action.")
         conn = get_connection()
@@ -1116,7 +1115,7 @@ class AgentSessionStore:
         conn = get_connection()
         try:
             monitored = conn.execute(
-                """SELECT archive_mode, auto_analysis, auto_reply, auto_memory FROM agent_groups WHERE owner_user_id=? AND peer_id=?
+                """SELECT archive_mode, auto_analysis, auto_memory FROM agent_groups WHERE owner_user_id=? AND peer_id=?
                    AND enabled=1 AND monitor_enabled=1""",
                 (int(owner_user_id), int(peer_id)),
             ).fetchone()
@@ -1151,8 +1150,8 @@ class AgentSessionStore:
                 else:
                     inbox_status = "archive_pending" if queue_automatic_actions and str(monitored["archive_mode"] or "none") == "all" else "observed"
                     analysis_status = "queued" if queue_automatic_actions and (
-                        bool(monitored["auto_analysis"]) or bool(monitored["auto_reply"])
-                        or bool(monitored["auto_memory"]) or str(monitored["archive_mode"] or "none") == "important"
+                        bool(monitored["auto_analysis"]) or bool(monitored["auto_memory"])
+                        or str(monitored["archive_mode"] or "none") == "important"
                     ) else "idle"
                 should_react = queue_automatic_actions and queue_reactions and (
                     (is_owner_message and owner_reactions_enabled)
@@ -1235,7 +1234,7 @@ class AgentSessionStore:
                 """SELECT i.peer_id, i.message_id FROM agent_inbox i
                    JOIN agent_groups g ON g.owner_user_id=? AND g.peer_id=i.peer_id
                    WHERE i.analysis_status='queued' AND i.received_at<=? AND g.enabled=1 AND g.monitor_enabled=1
-                     AND (g.auto_analysis=1 OR g.auto_reply=1 OR g.auto_memory=1 OR g.archive_mode='important')
+                     AND (g.auto_analysis=1 OR g.auto_memory=1 OR g.archive_mode='important')
                    ORDER BY i.received_at ASC LIMIT ?""",
                 (int(owner_user_id), now - 15, max(1, min(int(limit), 30))),
             ).fetchall()
@@ -1394,7 +1393,7 @@ class AgentSessionStore:
         conn = get_connection()
         try:
             monitored = conn.execute(
-                """SELECT archive_mode, auto_analysis, auto_reply, auto_memory FROM agent_groups WHERE owner_user_id=? AND peer_id=?
+                """SELECT archive_mode, auto_analysis, auto_memory FROM agent_groups WHERE owner_user_id=? AND peer_id=?
                    AND enabled=1 AND monitor_enabled=1""",
                 (int(owner_user_id), int(peer_id)),
             ).fetchone()
@@ -1406,7 +1405,7 @@ class AgentSessionStore:
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (int(peer_id), int(message_id), message_date, sender_id, (media_type or "")[:32] or None,
                  "archive_pending" if str(monitored["archive_mode"] or "none") == "all" else "observed",
-                 "queued" if bool(monitored["auto_analysis"]) or bool(monitored["auto_reply"]) or bool(monitored["auto_memory"]) or str(monitored["archive_mode"] or "none") == "important" else "idle",
+                 "queued" if bool(monitored["auto_analysis"]) or bool(monitored["auto_memory"]) or str(monitored["archive_mode"] or "none") == "important" else "idle",
                  time.time(), "off"),
             )
             conn.execute(

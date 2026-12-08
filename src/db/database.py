@@ -437,7 +437,6 @@ def init_db():
         auto_analysis INTEGER NOT NULL DEFAULT 0,
         auto_archive INTEGER NOT NULL DEFAULT 0,
         archive_mode TEXT NOT NULL DEFAULT 'none',
-        auto_reply INTEGER NOT NULL DEFAULT 0,
         auto_reactions INTEGER NOT NULL DEFAULT 0,
         auto_memory INTEGER NOT NULL DEFAULT 0,
         backfill_days INTEGER NOT NULL DEFAULT 7,
