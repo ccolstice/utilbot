@@ -596,6 +596,160 @@ class AgentSessionStore:
             conn.close()
 
     @staticmethod
+    def reaction_preferences(owner_user_id: int) -> dict[str, int | bool | None]:
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT key, value FROM agent_settings WHERE key IN (?, ?, ?, ?)",
+                ("agent_reaction_target_user_id", "agent_reaction_target_name",
+                 "agent_reaction_target_enabled", "agent_reaction_owner_enabled"),
+            ).fetchall()
+            values = {str(row["key"]): str(row["value"]) for row in rows}
+            try:
+                target_id = int(values.get("agent_reaction_target_user_id", ""))
+            except ValueError:
+                target_id = None
+            if target_id == int(owner_user_id):
+                target_id = None
+            return {
+                "target_user_id": target_id,
+                "target_name": values.get("agent_reaction_target_name"),
+                "target_enabled": values.get("agent_reaction_target_enabled") == "1" and target_id is not None,
+                "owner_enabled": values.get("agent_reaction_owner_enabled") == "1",
+            }
+        finally:
+            conn.close()
+
+    @staticmethod
+    def set_reaction_target(owner_user_id: int, user_id: int | None, display_name: str | None = None) -> None:
+        user_id = int(user_id) if user_id is not None else None
+        if user_id is not None and (user_id <= 0 or user_id == int(owner_user_id)):
+            raise ValueError("Выбери другого пользователя из беседы.")
+        conn = get_connection()
+        try:
+            old = conn.execute(
+                "SELECT value FROM agent_settings WHERE key='agent_reaction_target_user_id'",
+            ).fetchone()
+            old_id = int(old["value"]) if old and str(old["value"]).isdigit() else None
+            now = time.time()
+            updates = {
+                "agent_reaction_target_user_id": str(user_id or ""),
+                "agent_reaction_target_name": (str(display_name or "")[:100] if user_id else ""),
+            }
+            for key, value in updates.items():
+                conn.execute(
+                    """INSERT INTO agent_settings(key, value, updated_at) VALUES (?, ?, ?)
+                       ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+                    (key, value, now),
+                )
+            if old_id is not None and old_id != user_id:
+                conn.execute(
+                    "UPDATE agent_inbox SET reaction_status='off', reaction_next_at=NULL "
+                    "WHERE sender_id=? AND reaction_status='queued'", (old_id,),
+                )
+            if old_id != user_id:
+                conn.execute(
+                    """INSERT INTO agent_settings(key, value, updated_at) VALUES ('agent_reaction_target_enabled', '0', ?)
+                       ON CONFLICT(key) DO UPDATE SET value='0', updated_at=excluded.updated_at""",
+                    (now,),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def set_reaction_feature(owner_user_id: int, feature: str, enabled: bool) -> None:
+        setting = {
+            "target": "agent_reaction_target_enabled",
+            "owner": "agent_reaction_owner_enabled",
+        }.get(str(feature))
+        if not setting:
+            raise ValueError("Invalid reaction feature.")
+        conn = get_connection()
+        try:
+            if feature == "target" and enabled:
+                target = conn.execute(
+                    "SELECT value FROM agent_settings WHERE key='agent_reaction_target_user_id'",
+                ).fetchone()
+                if not target or not str(target["value"]).isdigit() or int(target["value"]) == int(owner_user_id):
+                    raise ValueError("Сначала выбери пользователя.")
+            now = time.time()
+            conn.execute(
+                """INSERT INTO agent_settings(key, value, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+                (setting, "1" if enabled else "0", now),
+            )
+            if not enabled:
+                sender_id = int(owner_user_id)
+                if feature == "target":
+                    row = conn.execute(
+                        "SELECT value FROM agent_settings WHERE key='agent_reaction_target_user_id'",
+                    ).fetchone()
+                    sender_id = int(row["value"]) if row and str(row["value"]).isdigit() else -1
+                conn.execute(
+                    "UPDATE agent_inbox SET reaction_status='off', reaction_next_at=NULL "
+                    "WHERE sender_id=? AND reaction_status='queued'", (sender_id,),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def clear_pending_reactions(owner_user_id: int) -> None:
+        conn = get_connection()
+        try:
+            conn.execute(
+                "UPDATE agent_inbox SET reaction_status='off', reaction_next_at=NULL WHERE reaction_status='queued'",
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def recent_reaction_sender_ids(owner_user_id: int, limit: int = 20, offset: int = 0) -> list[int]:
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                """SELECT i.sender_id, MAX(i.received_at) AS latest
+                   FROM agent_inbox i JOIN agent_groups g ON g.peer_id=i.peer_id
+                   WHERE g.owner_user_id=? AND g.enabled=1 AND g.monitor_enabled=1
+                     AND i.sender_id IS NOT NULL AND i.sender_id<>?
+                   GROUP BY i.sender_id ORDER BY latest DESC LIMIT ? OFFSET ?""",
+                (int(owner_user_id), int(owner_user_id), max(1, min(int(limit), 50)), max(0, int(offset))),
+            ).fetchall()
+            return [int(row["sender_id"]) for row in rows]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def is_recent_reaction_sender(owner_user_id: int, user_id: int) -> bool:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                """SELECT 1 FROM agent_inbox i JOIN agent_groups g ON g.peer_id=i.peer_id
+                   WHERE g.owner_user_id=? AND g.enabled=1 AND g.monitor_enabled=1 AND i.sender_id=? LIMIT 1""",
+                (int(owner_user_id), int(user_id)),
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+
+    @staticmethod
+    def recent_reaction_sender_count(owner_user_id: int) -> int:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                """SELECT COUNT(DISTINCT i.sender_id) AS count FROM agent_inbox i
+                   JOIN agent_groups g ON g.peer_id=i.peer_id
+                   WHERE g.owner_user_id=? AND g.enabled=1 AND g.monitor_enabled=1
+                     AND i.sender_id IS NOT NULL AND i.sender_id<>?""",
+                (int(owner_user_id), int(owner_user_id)),
+            ).fetchone()
+            return int(row["count"] or 0)
+        finally:
+            conn.close()
+
+    @staticmethod
     def selected_chat_ids(owner_user_id: int) -> set[int]:
         conn = get_connection()
         try:
@@ -801,20 +955,18 @@ class AgentSessionStore:
         conn = get_connection()
         try:
             rows = conn.execute(
-                "SELECT peer_id, auto_analysis, auto_reply, auto_reactions, auto_memory FROM agent_groups WHERE owner_user_id=? AND enabled=1",
+                "SELECT peer_id, auto_analysis, auto_reply, auto_memory FROM agent_groups WHERE owner_user_id=? AND enabled=1",
                 (int(owner_user_id),),
             ).fetchall()
             return {int(row["peer_id"]): {"auto_analysis": bool(row["auto_analysis"]),
                     "auto_reply": bool(row["auto_reply"]),
-                    "auto_reactions": bool(row["auto_reactions"]),
                     "auto_memory": bool(row["auto_memory"])} for row in rows}
         finally:
             conn.close()
 
     @staticmethod
     def toggle_group_action(owner_user_id: int, chat_id: int, action: str) -> bool:
-        column = {"analysis": "auto_analysis", "reply": "auto_reply", "reactions": "auto_reactions",
-                  "memory": "auto_memory"}.get(action)
+        column = {"analysis": "auto_analysis", "reply": "auto_reply", "memory": "auto_memory"}.get(action)
         if not column:
             raise ValueError("Invalid automatic group action.")
         conn = get_connection()
@@ -842,18 +994,13 @@ class AgentSessionStore:
                 f"UPDATE agent_groups SET {column}=?, updated_at=? WHERE owner_user_id=? AND peer_id=?",
                 (1 if enabled else 0, now, int(owner_user_id), int(chat_id)),
             )
-            if action == "reactions" and not enabled:
-                conn.execute(
-                    "UPDATE agent_inbox SET reaction_status='off' WHERE peer_id=? AND reaction_status='queued'",
-                    (int(chat_id),),
-                )
             conn.commit()
             return enabled
         finally:
             conn.close()
 
     @staticmethod
-    def pending_reaction_messages(owner_user_id: int, limit: int = 20) -> list[tuple[int, int]]:
+    def pending_reaction_messages(owner_user_id: int, limit: int = 20) -> list[tuple[int, int, int]]:
         now = time.time()
         conn = get_connection()
         try:
@@ -861,23 +1008,46 @@ class AgentSessionStore:
                 "UPDATE agent_inbox SET reaction_status='uncertain' WHERE reaction_status='sending' AND received_at<?",
                 (now - 600,),
             )
+            settings = conn.execute(
+                "SELECT key, value FROM agent_settings WHERE key IN (?, ?, ?)",
+                ("agent_reaction_target_user_id", "agent_reaction_target_enabled", "agent_reaction_owner_enabled"),
+            ).fetchall()
+            prefs = {str(row["key"]): str(row["value"]) for row in settings}
+            try:
+                target_user_id = int(prefs.get("agent_reaction_target_user_id", ""))
+            except ValueError:
+                target_user_id = None
+            owner_enabled = prefs.get("agent_reaction_owner_enabled") == "1"
+            target_enabled = prefs.get("agent_reaction_target_enabled") == "1" and target_user_id is not None
+            if not owner_enabled and not target_enabled:
+                conn.commit()
+                return []
             rows = conn.execute(
-                """SELECT i.peer_id, i.message_id FROM agent_inbox i JOIN agent_groups g
-                   ON g.owner_user_id=? AND g.peer_id=i.peer_id
+                """SELECT i.peer_id, i.message_id, i.sender_id FROM agent_inbox i
                    WHERE i.reaction_status='queued' AND (i.reaction_next_at IS NULL OR i.reaction_next_at<=?)
-                     AND g.enabled=1 AND g.monitor_enabled=1 AND g.auto_reactions=1
                    ORDER BY i.received_at LIMIT ?""",
-                (int(owner_user_id), now, max(1, min(int(limit), 50))),
+                (now, max(1, min(int(limit) * 5, 250))),
             ).fetchall()
             result = []
             for row in rows:
+                sender_id = int(row["sender_id"]) if row["sender_id"] is not None else None
+                if not ((owner_enabled and sender_id == int(owner_user_id))
+                        or (target_enabled and sender_id == target_user_id)):
+                    conn.execute(
+                        "UPDATE agent_inbox SET reaction_status='off', reaction_next_at=NULL "
+                        "WHERE peer_id=? AND message_id=? AND reaction_status='queued'",
+                        (int(row["peer_id"]), int(row["message_id"])),
+                    )
+                    continue
                 key = (int(row["peer_id"]), int(row["message_id"]))
                 cur = conn.execute(
                     "UPDATE agent_inbox SET reaction_status='sending' WHERE peer_id=? AND message_id=? AND reaction_status='queued'",
                     key,
                 )
                 if cur.rowcount:
-                    result.append(key)
+                    result.append((key[0], key[1], sender_id))
+                if len(result) >= max(1, int(limit)):
+                    break
             conn.commit()
             return result
         finally:
@@ -939,34 +1109,66 @@ class AgentSessionStore:
     @staticmethod
     def record_incoming_batch(owner_user_id: int, peer_id: int, messages: list[dict], *,
                               advance_cursor: bool = True,
-                              queue_automatic_actions: bool = True) -> None:
+                              queue_automatic_actions: bool = True,
+                              queue_reactions: bool = True) -> None:
         if not messages:
             return
         conn = get_connection()
         try:
             monitored = conn.execute(
-                """SELECT archive_mode, auto_analysis, auto_reply, auto_reactions, auto_memory FROM agent_groups WHERE owner_user_id=? AND peer_id=?
+                """SELECT archive_mode, auto_analysis, auto_reply, auto_memory FROM agent_groups WHERE owner_user_id=? AND peer_id=?
                    AND enabled=1 AND monitor_enabled=1""",
                 (int(owner_user_id), int(peer_id)),
             ).fetchone()
-            if not monitored:
-                return
             now = time.time()
             max_message_id = 0
-            inbox_status = "archive_pending" if queue_automatic_actions and str(monitored["archive_mode"] or "none") == "all" else "observed"
-            analysis_status = "queued" if queue_automatic_actions and (bool(monitored["auto_analysis"]) or bool(monitored["auto_reply"]) or bool(monitored["auto_memory"]) or str(monitored["archive_mode"] or "none") == "important") else "idle"
-            reaction_status = "queued" if queue_automatic_actions and bool(monitored["auto_reactions"]) else "off"
+            settings = conn.execute(
+                "SELECT key, value FROM agent_settings WHERE key IN (?, ?, ?)",
+                ("agent_reaction_target_user_id", "agent_reaction_target_enabled", "agent_reaction_owner_enabled"),
+            ).fetchall()
+            reaction_settings = {str(row["key"]): str(row["value"]) for row in settings}
+            try:
+                target_sender_id = int(reaction_settings.get("agent_reaction_target_user_id", ""))
+            except ValueError:
+                target_sender_id = -1
+            if target_sender_id == int(owner_user_id):
+                target_sender_id = -1
+            target_reactions_enabled = reaction_settings.get("agent_reaction_target_enabled") == "1"
+            owner_reactions_enabled = reaction_settings.get("agent_reaction_owner_enabled") == "1"
             for item in messages:
                 message_id = int(item["message_id"])
                 max_message_id = max(max_message_id, message_id)
+                sender_id = int(item["sender_id"]) if item.get("sender_id") is not None else None
+                is_owner_message = bool(item.get("is_outgoing")) or sender_id == int(owner_user_id)
+                if is_owner_message and sender_id is None:
+                    sender_id = int(owner_user_id)
+                if not monitored:
+                    inbox_status = "observed"
+                    analysis_status = "idle"
+                elif is_owner_message:
+                    inbox_status = "observed"
+                    analysis_status = "idle"
+                else:
+                    inbox_status = "archive_pending" if queue_automatic_actions and str(monitored["archive_mode"] or "none") == "all" else "observed"
+                    analysis_status = "queued" if queue_automatic_actions and (
+                        bool(monitored["auto_analysis"]) or bool(monitored["auto_reply"])
+                        or bool(monitored["auto_memory"]) or str(monitored["archive_mode"] or "none") == "important"
+                    ) else "idle"
+                should_react = queue_automatic_actions and queue_reactions and (
+                    (is_owner_message and owner_reactions_enabled)
+                    or (not is_owner_message and target_reactions_enabled and sender_id == target_sender_id)
+                )
+                if not monitored and not should_react:
+                    continue
+                reaction_status = "queued" if should_react else "off"
                 conn.execute(
                     """INSERT OR IGNORE INTO agent_inbox
                        (peer_id, message_id, message_date, sender_id, media_type, status, analysis_status, received_at, reaction_status)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (int(peer_id), message_id, item.get("message_date"), item.get("sender_id"),
+                    (int(peer_id), message_id, item.get("message_date"), sender_id,
                      (item.get("media_type") or "")[:32] or None, inbox_status, analysis_status, now, reaction_status),
                 )
-            if max_message_id and advance_cursor:
+            if max_message_id and advance_cursor and monitored:
                 conn.execute(
                     """UPDATE agent_groups SET last_seen_message_id=MAX(last_seen_message_id, ?), updated_at=?
                        WHERE owner_user_id=? AND peer_id=? AND enabled=1 AND monitor_enabled=1""",
@@ -1192,7 +1394,7 @@ class AgentSessionStore:
         conn = get_connection()
         try:
             monitored = conn.execute(
-                """SELECT archive_mode, auto_analysis, auto_reply, auto_reactions, auto_memory FROM agent_groups WHERE owner_user_id=? AND peer_id=?
+                """SELECT archive_mode, auto_analysis, auto_reply, auto_memory FROM agent_groups WHERE owner_user_id=? AND peer_id=?
                    AND enabled=1 AND monitor_enabled=1""",
                 (int(owner_user_id), int(peer_id)),
             ).fetchone()
@@ -1205,7 +1407,7 @@ class AgentSessionStore:
                 (int(peer_id), int(message_id), message_date, sender_id, (media_type or "")[:32] or None,
                  "archive_pending" if str(monitored["archive_mode"] or "none") == "all" else "observed",
                  "queued" if bool(monitored["auto_analysis"]) or bool(monitored["auto_reply"]) or bool(monitored["auto_memory"]) or str(monitored["archive_mode"] or "none") == "important" else "idle",
-                 time.time(), "queued" if bool(monitored["auto_reactions"]) else "off"),
+                 time.time(), "off"),
             )
             conn.execute(
                 """UPDATE agent_groups SET last_seen_message_id=MAX(last_seen_message_id, ?), updated_at=?

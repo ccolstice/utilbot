@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import logging
+import time
 from pathlib import Path
 
 from src.utils.folder_emojis import random_folder_emoji
@@ -588,6 +589,10 @@ def init_db():
         "CREATE INDEX IF NOT EXISTS idx_agent_inbox_received "
         "ON agent_inbox(received_at)"
     )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agent_inbox_sender_recent "
+        "ON agent_inbox(sender_id, received_at DESC)"
+    )
     _ensure_column(conn, "agent_actions", "owner_user_id INTEGER NOT NULL DEFAULT 0")
     _ensure_column(conn, "agent_actions", "payload_json TEXT NOT NULL DEFAULT '{}'")
     _ensure_column(conn, "agent_actions", "expires_at REAL")
@@ -736,6 +741,22 @@ def init_db():
            SELECT owner_user_id,telegram_user_id,telegram_username,encrypted_session,1,updated_at,updated_at
            FROM agent_telegram_sessions"""
     )
+
+    # Retire the previous per-group mode that reacted to every sender. The new
+    # targeted reaction modes must start with an empty queue so no old messages
+    # receive an unexpected reaction after deployment.
+    reaction_migration = conn.execute(
+        "SELECT value FROM agent_settings WHERE key='agent_reaction_target_migration_v1'"
+    ).fetchone()
+    if not reaction_migration:
+        conn.execute("UPDATE agent_groups SET auto_reactions=0 WHERE auto_reactions<>0")
+        conn.execute(
+            "UPDATE agent_inbox SET reaction_status='off', reaction_next_at=NULL WHERE reaction_status='queued'"
+        )
+        conn.execute(
+            "INSERT INTO agent_settings(key, value, updated_at) VALUES ('agent_reaction_target_migration_v1', '1', ?)",
+            (time.time(),),
+        )
 
     conn.commit()
     conn.close()

@@ -6,6 +6,7 @@ import io
 import logging
 import os
 import re
+import secrets
 import tempfile
 import time
 import traceback
@@ -38,6 +39,7 @@ from src.services.agent.task_store import AgentTaskStore
 
 logger = logging.getLogger(__name__)
 AUTO_REACTION_POOL = AGENT_REACTION_POOL
+OWNER_CUTE_REACTION_POOL = ("🥰", "😍", "😘", "💖", "💕", "🫶", "✨")
 
 
 class AgentBackfillReconciliationPending(RuntimeError):
@@ -76,6 +78,8 @@ class TelethonReadonlyPoc:
         self._password_chat_id: int | None = None
         self._dialogs_by_account: dict[int, dict[int, Any]] = {}
         self._operation_lock = asyncio.Lock()
+        self._monitor_config_wakeup: asyncio.Event | None = None
+        self._reaction_preferences_version = 0
 
     @property
     def enabled(self) -> bool:
@@ -86,6 +90,11 @@ class TelethonReadonlyPoc:
 
     def set_action_proposal_sender(self, sender) -> None:
         self._action_proposal_sender = sender
+
+    def wake_monitor_for_reaction_change(self) -> None:
+        self._reaction_preferences_version += 1
+        if self._monitor_config_wakeup is not None:
+            self._monitor_config_wakeup.set()
 
     async def _require_agent_active(self) -> None:
         if not self._settings.agent_enabled or not self.enabled or await asyncio.to_thread(AgentSessionStore.emergency_stopped):
@@ -764,6 +773,11 @@ class TelethonReadonlyPoc:
                             archive_message_id=int(result.id), media_status=media_status,
                             search_text=body, source_date=message.date.astimezone(timezone.utc).isoformat() if message.date else None,
                         )
+                        logger.info(
+                            "Agent archive copy complete owner_id=%s source_peer_id=%s source_message_id=%s "
+                            "archive_chat_id=%s archive_message_id=%s media_status=%s",
+                            owner_id, peer_id, message_id, int(config["archive_chat_id"]), int(result.id), media_status,
+                        )
                         return {"status": "copied", "archive_message_id": int(result.id), "media_status": media_status}
                     media_size = int(media_size)
                     reserved = await asyncio.to_thread(
@@ -782,6 +796,11 @@ class TelethonReadonlyPoc:
                             AgentArchiveStore.set_copy_status, int(peer_id), int(message_id), "copied",
                             archive_message_id=int(result.id), media_status=media_status,
                             search_text=body, source_date=message.date.astimezone(timezone.utc).isoformat() if message.date else None,
+                        )
+                        logger.info(
+                            "Agent archive copy complete owner_id=%s source_peer_id=%s source_message_id=%s "
+                            "archive_chat_id=%s archive_message_id=%s media_status=%s",
+                            owner_id, peer_id, message_id, int(config["archive_chat_id"]), int(result.id), media_status,
                         )
                         return {"status": "copied", "archive_message_id": int(result.id), "media_status": media_status}
                     fd, temp_path = tempfile.mkstemp(prefix="agent-archive-")
@@ -815,7 +834,9 @@ class TelethonReadonlyPoc:
                                 formatting_entities=marker_entities,
                             )
                             logger.info(
-                                "Agent archive media transfer complete download_bytes=%s upload_bytes=%s",
+                                "Agent archive media transfer complete owner_id=%s source_peer_id=%s source_message_id=%s "
+                                "archive_chat_id=%s archive_message_id=%s download_bytes=%s upload_bytes=%s",
+                                owner_id, peer_id, message_id, int(config["archive_chat_id"]), int(result.id),
                                 actual_size, actual_size,
                             )
                 else:
@@ -826,6 +847,12 @@ class TelethonReadonlyPoc:
                     archive_message_id=int(result.id), media_status=media_status,
                     search_text=body, source_date=message.date.astimezone(timezone.utc).isoformat() if message.date else None,
                 )
+                if media_status not in {"none", "copied"}:
+                    logger.info(
+                        "Agent archive copy complete owner_id=%s source_peer_id=%s source_message_id=%s "
+                        "archive_chat_id=%s archive_message_id=%s media_status=%s",
+                        owner_id, peer_id, message_id, int(config["archive_chat_id"]), int(result.id), media_status,
+                    )
                 return {"status": "copied", "archive_message_id": int(result.id), "media_status": media_status}
             except Exception:
                 # The remote API may have accepted the send before the connection failed.
@@ -1030,30 +1057,28 @@ class TelethonReadonlyPoc:
             allow_reactions=self._settings.agent_allow_reactions,
         )
         if not policy.permits("send_reaction", autonomous=True):
+            await asyncio.to_thread(AgentSessionStore.clear_pending_reactions, owner_id)
             return
         await self._require_agent_active()
         items = await asyncio.to_thread(AgentSessionStore.pending_reaction_messages, owner_id, 10)
         if not items:
             return
-        modes = await asyncio.to_thread(AgentSessionStore.group_action_modes, owner_id)
         client = await self._client_for_feature("reactions")
         if not await self._ensure_owner_session(client):
-            for peer_id, message_id in items:
+            for peer_id, message_id, _sender_id in items:
                 await asyncio.to_thread(AgentSessionStore.finish_reaction, peer_id, message_id, "failed")
             return
-        for peer_id, message_id in items:
+        for peer_id, message_id, sender_id in items:
             try:
                 await self._require_agent_active()
-                if not modes.get(peer_id, {}).get("auto_reactions"):
-                    await asyncio.to_thread(AgentSessionStore.finish_reaction, peer_id, message_id, "off")
-                    continue
                 policy.require("send_reaction", autonomous=True)
                 account_dialogs = self._dialogs_for(client)
                 entity = account_dialogs.get(peer_id)
                 if entity is None:
                     entity = await client.get_entity(peer_id)
                     account_dialogs[peer_id] = entity
-                reaction_emoji = AUTO_REACTION_POOL[(abs(peer_id) + int(message_id)) % len(AUTO_REACTION_POOL)]
+                pool = OWNER_CUTE_REACTION_POOL if int(sender_id) == int(owner_id) else AUTO_REACTION_POOL
+                reaction_emoji = secrets.choice(pool)
                 await client(functions.messages.SendReactionRequest(
                     peer=entity, msg_id=message_id,
                     reaction=[types.ReactionEmoji(emoticon=reaction_emoji)],
@@ -1070,6 +1095,40 @@ class TelethonReadonlyPoc:
                     await asyncio.to_thread(AgentSessionStore.finish_reaction, peer_id, message_id, "uncertain")
                 logger.warning("Automatic reaction failed peer_id=%s message_id=%s error=%s",
                                peer_id, message_id, type(exc).__name__)
+
+    async def recent_reaction_candidates(self, owner_id: int, limit: int = 10,
+                                        offset: int = 0) -> list[dict[str, Any]]:
+        """Resolve recently observed group senders for the owner's reaction picker."""
+        sender_ids = await asyncio.to_thread(
+            AgentSessionStore.recent_reaction_sender_ids, owner_id, limit, offset,
+        )
+        if not sender_ids:
+            return []
+        client = await self._client_for_feature("reactions")
+        candidates: list[dict[str, Any]] = []
+        async with self._operation_lock:
+            if not await self._ensure_owner_session(client):
+                raise RuntimeError("Аккаунт Telegram не подключён.")
+            cache = self._dialogs_for(client)
+            for sender_id in sender_ids:
+                try:
+                    entity = cache.get(sender_id)
+                    if entity is None:
+                        entity = await client.get_entity(sender_id)
+                        cache[sender_id] = entity
+                    name = " ".join(part for part in (
+                        str(getattr(entity, "first_name", "") or "").strip(),
+                        str(getattr(entity, "last_name", "") or "").strip(),
+                    )).strip()
+                    username = str(getattr(entity, "username", "") or "").strip()
+                    display = name or (f"@{username}" if username else f"Пользователь {sender_id}")
+                    if username and name:
+                        display += f" (@{username})"
+                    candidates.append({"user_id": int(sender_id), "display_name": display[:80]})
+                except Exception as exc:
+                    logger.debug("Could not resolve reaction candidate %s (%s)", sender_id, type(exc).__name__)
+                    candidates.append({"user_id": int(sender_id), "display_name": f"Пользователь {sender_id}"})
+        return candidates
 
     async def process_daily_digest(self, owner_id: int) -> None:
         await self._require_agent_active()
@@ -1748,7 +1807,7 @@ class TelethonReadonlyPoc:
                     future.cancel()
 
     async def monitor_selected_groups(self) -> None:
-        """Persist only lightweight metadata for new messages in opted-in groups."""
+        """Watch opted-in groups and globally route only explicitly targeted reaction events."""
         client: TelegramClient | None = None
         handler_client: TelegramClient | None = None
         handler = None
@@ -1757,8 +1816,12 @@ class TelethonReadonlyPoc:
         catchup_remaining: dict[int, int] = {}
         catchup_last_run: dict[int, float] = {}
         monitor_wakeup = asyncio.Event()
+        self._monitor_config_wakeup = monitor_wakeup
         dropped_metadata = 0
         owner_id = self._settings.secretary_owner_user_id
+        reaction_preferences: dict[str, Any] = {}
+        reaction_preferences_refresh_at = 0.0
+        loaded_reaction_preferences_version = -1
         while True:
             try:
                 emergency_stop = await asyncio.to_thread(AgentSessionStore.emergency_stopped)
@@ -1768,14 +1831,27 @@ class TelethonReadonlyPoc:
                         handler_client = None
                         handler = None
                         monitored_ids.clear()
-                    await asyncio.sleep(30)
+                    try:
+                        await asyncio.wait_for(monitor_wakeup.wait(), timeout=30)
+                    except asyncio.TimeoutError:
+                        pass
+                    monitor_wakeup.clear()
                     continue
 
                 desired_ids = await asyncio.to_thread(AgentSessionStore.monitoring_chat_ids, owner_id)
+                loop_time = asyncio.get_running_loop().time()
+                current_preferences_version = self._reaction_preferences_version
+                if (loop_time - reaction_preferences_refresh_at >= 30
+                        or loaded_reaction_preferences_version != current_preferences_version):
+                    reaction_preferences = await asyncio.to_thread(AgentSessionStore.reaction_preferences, owner_id)
+                    reaction_preferences_refresh_at = loop_time
+                    loaded_reaction_preferences_version = current_preferences_version
+                reactions_active = bool(reaction_preferences.get("target_enabled") or reaction_preferences.get("owner_enabled"))
                 archive_config = await asyncio.to_thread(AgentArchiveStore.get_config, owner_id)
+                archive_chat_id = int(archive_config["archive_chat_id"]) if archive_config else None
                 if archive_config:
-                    desired_ids.discard(int(archive_config["archive_chat_id"]))
-                if not desired_ids:
+                    desired_ids.discard(archive_chat_id)
+                if not desired_ids and not reactions_active:
                     pending_metadata.clear()
                     catchup_remaining.clear()
                     catchup_last_run.clear()
@@ -1784,7 +1860,11 @@ class TelethonReadonlyPoc:
                         handler_client = None
                         handler = None
                         monitored_ids.clear()
-                    await asyncio.sleep(30)
+                    try:
+                        await asyncio.wait_for(monitor_wakeup.wait(), timeout=30)
+                    except asyncio.TimeoutError:
+                        pass
+                    monitor_wakeup.clear()
                     continue
 
                 client = await self._client_for_feature("monitor")
@@ -1822,28 +1902,44 @@ class TelethonReadonlyPoc:
                         (handler_client or client).remove_event_handler(handler)
                         handler = None
                         handler_client = None
-                    dialogs = await client.get_dialogs(limit=200)
-                    by_id = {int(dialog.id): dialog.entity for dialog in dialogs if dialog.is_group}
                     entity_by_peer: dict[int, Any] = {}
-                    for peer_id in sorted(desired_ids):
-                        entity = by_id.get(peer_id)
-                        if entity is None:
-                            try:
-                                entity = await client.get_entity(peer_id)
-                            except Exception as exc:
-                                logger.info("Agent monitor cannot resolve selected group (%s)", type(exc).__name__)
-                                continue
-                        entity_by_peer[peer_id] = entity
-                    if not entity_by_peer:
-                        monitored_ids = set()
-                        await asyncio.sleep(15)
-                        continue
+                    if desired_ids:
+                        dialogs = await client.get_dialogs(limit=200)
+                        by_id = {int(dialog.id): dialog.entity for dialog in dialogs if dialog.is_group}
+                        for peer_id in sorted(desired_ids):
+                            entity = by_id.get(peer_id)
+                            if entity is None:
+                                try:
+                                    entity = await client.get_entity(peer_id)
+                                except Exception as exc:
+                                    logger.info("Agent monitor cannot resolve selected group (%s)", type(exc).__name__)
+                                    continue
+                            entity_by_peer[peer_id] = entity
 
                     async def capture(event: events.NewMessage.Event) -> None:
                         nonlocal dropped_metadata
                         message = event.message
                         peer_id = int(event.chat_id or 0)
-                        if not peer_id or not message or not message.id or bool(getattr(message, "out", False)):
+                        if not peer_id or not message or not message.id:
+                            return
+                        if archive_chat_id is not None and peer_id == archive_chat_id:
+                            return
+                        is_outgoing = bool(getattr(message, "out", False))
+                        sender_id = int(owner_id) if is_outgoing else (
+                            int(message.sender_id) if message.sender_id is not None else None
+                        )
+                        watched_group = peer_id in desired_ids
+                        target_message = (
+                            bool(reaction_preferences.get("target_enabled"))
+                            and sender_id is not None
+                            and sender_id == reaction_preferences.get("target_user_id")
+                            and not is_outgoing
+                        )
+                        owner_message = (
+                            bool(reaction_preferences.get("owner_enabled"))
+                            and (is_outgoing or sender_id == int(owner_id))
+                        )
+                        if not watched_group and not target_message and not owner_message:
                             return
                         media_type = (
                             "photo" if message.photo else "video" if message.video else
@@ -1852,18 +1948,20 @@ class TelethonReadonlyPoc:
                         )
                         if len(pending_metadata) == pending_metadata.maxlen:
                             dropped_metadata += 1
-                            catchup_remaining.setdefault(peer_id, 500)
+                            if watched_group:
+                                catchup_remaining.setdefault(peer_id, 500)
                             return
                         pending_metadata.append((peer_id, {
                             "message_id": int(message.id),
                             "message_date": message.date.timestamp() if message.date else None,
-                            "sender_id": int(message.sender_id) if message.sender_id is not None else None,
+                            "sender_id": sender_id,
+                            "is_outgoing": is_outgoing,
                             "media_type": media_type,
                         }))
                         monitor_wakeup.set()
 
                     handler = capture
-                    client.add_event_handler(handler, events.NewMessage(chats=list(entity_by_peer.values())))
+                    client.add_event_handler(handler, events.NewMessage(incoming=None, outgoing=None))
                     handler_client = client
                     monitored_ids = desired_ids
                     checkpoints = await asyncio.to_thread(AgentSessionStore.monitoring_checkpoints, owner_id)
@@ -1876,7 +1974,10 @@ class TelethonReadonlyPoc:
                                 await asyncio.to_thread(
                                     AgentSessionStore.advance_group_cursor, owner_id, peer_id, int(latest[0].id),
                                 )
-                    logger.info("Agent read-only monitor subscribed to %d selected groups", len(entity_by_peer))
+                    logger.info(
+                        "Agent read-only monitor active selected_groups=%s global_reactions=%s",
+                        len(entity_by_peer), reactions_active,
+                    )
                 try:
                     await asyncio.wait_for(monitor_wakeup.wait(), timeout=30)
                 except asyncio.TimeoutError:
@@ -1894,6 +1995,7 @@ class TelethonReadonlyPoc:
                         await asyncio.to_thread(
                             AgentSessionStore.record_incoming_batch, owner_id, peer_id, messages,
                             advance_cursor=peer_id not in catchup_remaining,
+                            queue_reactions=self._settings.agent_allow_reactions and self._settings.agent_enabled,
                         )
 
                 # Restart/overflow catch-up is processed in bounded pages. Keep
