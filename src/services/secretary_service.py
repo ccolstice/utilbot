@@ -174,7 +174,8 @@ class SecretaryService:
                  agent_archive_configure_handler=None, agent_archive_modes_handler=None,
                  agent_archive_mode_set_handler=None, agent_backfill_handler=None,
                  agent_memory_write_handler=None, agent_confirm_action_handler=None,
-                 agent_reject_action_handler=None):
+                 agent_reject_action_handler=None, agent_reaction_candidates_handler=None,
+                 agent_reaction_preferences_changed_handler=None):
         self.settings = settings
         self.token = settings.secretary_bot_token
         self.owner_id = settings.secretary_owner_user_id
@@ -214,6 +215,8 @@ class SecretaryService:
         self.agent_memory_write_handler = agent_memory_write_handler
         self.agent_confirm_action_handler = agent_confirm_action_handler
         self.agent_reject_action_handler = agent_reject_action_handler
+        self.agent_reaction_candidates_handler = agent_reaction_candidates_handler
+        self.agent_reaction_preferences_changed_handler = agent_reaction_preferences_changed_handler
         self.agent_waiting_for_question = False
         self.agent_question_scope_peer: int | None = None
         self.agent_backfill_waiting_peer: int | None = None
@@ -688,6 +691,7 @@ class SecretaryService:
                  {"text": "👥 Группы", "callback_data": "agent:groups"}],
                 [{"text": "📋 Задачи", "callback_data": "agent:tasks"},
                  {"text": "📚 Архив", "callback_data": "agent:archive"}],
+                [{"text": "💞 Реакции", "callback_data": "agent:reactions"}],
                 [{"text": "🧠 Память и действия", "callback_data": "agent:memory"},
                  {"text": "❔ HELP", "callback_data": "agent:help"}],
                 [{"text": f"🗓 Сводки: {'вкл' if digest_enabled else 'выкл'}",
@@ -740,10 +744,11 @@ class SecretaryService:
             "• Новая задача — вопрос по одной выбранной группе или по всем подключённым.\n"
             "• Группы — подключить чаты и отдельно включить мониторинг.\n"
             "• Мониторинг нужен для фоновых режимов. Автоанализ разбирает новые сообщения; автопамять сохраняет факты и решения.\n"
-            "• Автоответ пишет в группу от твоего аккаунта. Реакции ставятся на новые сообщения (💩💊💀🤮); нужны мониторинг и AGENT_ALLOW_REACTIONS=1.\n"
+            "• Автоответ пишет в группу от твоего аккаунта. В разделе «Реакции» можно выбрать одного пользователя для 💩💊💀🤮 и отдельно включить милые реакции только на свои сообщения.\n"
             "• Архив: выкл. / важное / всё. «Важное» копирует конкретные факты и срочное; обсуждения идут в сводку. «Всё» копирует каждое сообщение.\n"
             "• Загрузить историю — копирует старые сообщения в архив без AI-анализа.\n"
             "• Автосводки — дневные итоги сообщений с меткой DIGEST.\n"
+            "• Реакции работают только в выбранных чатах с включённым мониторингом и при AGENT_ALLOW_REACTIONS=1.\n"
             "• Память и действия — заметки и подтверждение предложенных ответов/реакций; без подтверждения ручное действие не отправляется.\n"
             "• Данные и Telegram-сессия — удалить архивные данные или отозвать доступ аккаунта.\n\n"
             "Для большого периода выбери конкретную группу и задай короткий вопрос. Агент ограничивает число чтений, чтобы задача не зациклилась."
@@ -793,7 +798,6 @@ class SecretaryService:
         archive_modes = await self.agent_archive_modes_handler() if self.agent_archive_modes_handler else {}
         archive_mode = archive_modes.get(int(peer_id), "none")
         archive_config = await self.agent_archive_config_handler() if self.agent_archive_config_handler else None
-        reaction_status = await asyncio.to_thread(AgentSessionStore.reaction_status_summary, int(peer_id))
         mode_label = {"none": "выкл", "important": "важное", "all": "всё"}.get(archive_mode, "выкл")
         rows = [
             [{"text": f"👁 Мониторинг: {'вкл' if monitoring else 'выкл'}",
@@ -804,8 +808,6 @@ class SecretaryService:
               "callback_data": f"agent:auto_memory:{peer_id}:{page}"}],
             [{"text": f"💬 Автоответ: {'вкл' if actions.get('auto_reply') else 'выкл'}",
               "callback_data": f"agent:auto_reply:{peer_id}:{page}"}],
-            [{"text": f"💩💊💀🤮 Реакции: {'вкл' if actions.get('auto_reactions') else 'выкл'}",
-              "callback_data": f"agent:auto_reactions:{peer_id}:{page}"}],
             [{"text": f"📚 Режим архива: {mode_label}",
               "callback_data": f"agent:archive_mode:{peer_id}:{page}"}],
         ]
@@ -817,13 +819,82 @@ class SecretaryService:
         rows.append([{"text": "⬅️ К группам", "callback_data": f"agent:groups_page:{page}"}])
         monitor_note = ("Мониторинг включён." if monitoring else
                         "Мониторинг выключен; при выключении фоновые режимы сбрасываются. Включи мониторинг, затем нужные режимы.")
-        status = (f"⚙️ {title}\n\n{monitor_note} Автоответ и реакции работают только при включённом мониторинге.\n"
-                  f"Глобальные реакции в Render: {'разрешены' if self.settings.agent_allow_reactions else 'выключены (AGENT_ALLOW_REACTIONS=1 нужен для включения)'}.\n"
-                  f"Состояние реакций: в очереди {reaction_status.get('queued', 0)}, отправлено {reaction_status.get('sent', 0)}, "
-                  f"ошибка/неясный результат {reaction_status.get('failed', 0) + reaction_status.get('uncertain', 0)}.\n"
+        status = (f"⚙️ {title}\n\n{monitor_note} Автоответ работает только при включённом мониторинге. Реакции настраиваются отдельно в Агент → Реакции.\n"
                   f"Архивная группа: {archive_config['archive_title'] if archive_config else 'не подключена'}. "
                   "Сначала подключи её через Агент → Архив, затем выбери режим архивации.")
         await self._render_control_panel(chat_id, status, rows, message_id)
+
+    async def _agent_reactions(self, chat_id: int, message_id: int | None = None):
+        preferences = await asyncio.to_thread(AgentSessionStore.reaction_preferences, self.owner_id)
+        target_id = preferences.get("target_user_id")
+        target_name = preferences.get("target_name") or (f"ID {target_id}" if target_id else "не выбран")
+        target_on = bool(preferences.get("target_enabled"))
+        owner_on = bool(preferences.get("owner_enabled"))
+        policy_note = ("Разрешены в Render." if self.settings.agent_allow_reactions else
+                       "Сейчас выключены в Render: для отправки нужно AGENT_ALLOW_REACTIONS=1.")
+        status = (
+            "💞 Реакции\n\n"
+            f"На пользователя: {'вкл' if target_on else 'выкл'} · {target_name}\n"
+            "Пул: 💩 💊 💀 🤮 · только сообщения выбранного пользователя.\n\n"
+            f"На твои сообщения: {'вкл' if owner_on else 'выкл'}\n"
+            "Пул: 🥰 😍 😘 💖 💕 🫶 ✨ · случайная реакция на каждое новое твоё сообщение.\n\n"
+            "Реакции отслеживаются по новым сообщениям во всех чатах аккаунта. Настроенный приватный архив исключён.\n"
+            f"{policy_note}"
+        )
+        rows = [
+            [{"text": f"{'✅' if target_on else '▫️'} Реакции выбранному пользователю",
+              "callback_data": "agent:reaction_target_toggle"}],
+            [{"text": "👤 Выбрать пользователя", "callback_data": "agent:reaction_targets"}],
+            [{"text": "🧹 Сбросить пользователя", "callback_data": "agent:reaction_target_clear"}],
+            [{"text": f"{'✅' if owner_on else '▫️'} Милые реакции на мои сообщения",
+              "callback_data": "agent:reaction_owner_toggle"}],
+            [{"text": "⬅️ Агент", "callback_data": "agent:menu"}],
+        ]
+        await self._render_control_panel(chat_id, status, rows, message_id)
+
+    async def _agent_reaction_targets(self, chat_id: int, message_id: int | None = None, page: int = 0):
+        total = await asyncio.to_thread(AgentSessionStore.recent_reaction_sender_count, self.owner_id)
+        if total <= 0:
+            await self._render_control_panel(
+                chat_id,
+                "Пока нет списка участников из отслеживаемых сообщений. Включи мониторинг нужного чата и дождись сообщения от этого человека.",
+                [[{"text": "⬅️ Реакции", "callback_data": "agent:reactions"}]], message_id,
+            )
+            return
+        page_size = 10
+        page_count = max(1, (total + page_size - 1) // page_size)
+        page = max(0, min(int(page), page_count - 1))
+        if not self.agent_reaction_candidates_handler:
+            candidates = []
+        else:
+            candidates = await self.agent_reaction_candidates_handler(page)
+        if not candidates:
+            await self._render_control_panel(
+                chat_id, "На этой странице никого не удалось разрешить. Попробуй другую страницу или открой список позже.",
+                [[{"text": "⬅️ Реакции", "callback_data": "agent:reactions"}]], message_id,
+            )
+            return
+        preferences = await asyncio.to_thread(AgentSessionStore.reaction_preferences, self.owner_id)
+        selected_id = preferences.get("target_user_id")
+        rows = []
+        for item in candidates[:page_size]:
+            user_id = int(item["user_id"])
+            selected = user_id == selected_id
+            rows.append([{"text": f"{'✅ ' if selected else ''}{str(item['display_name'])[:55]}",
+                          "callback_data": f"agent:reaction_select:{user_id}:{page}"}])
+        navigation = []
+        if page:
+            navigation.append({"text": "⬅️", "callback_data": f"agent:reaction_targets:{page - 1}"})
+        if page + 1 < page_count:
+            navigation.append({"text": "➡️", "callback_data": f"agent:reaction_targets:{page + 1}"})
+        if navigation:
+            rows.append(navigation)
+        rows.append([{"text": "⬅️ Реакции", "callback_data": "agent:reactions"}])
+        await self._render_control_panel(
+            chat_id,
+            f"Выбери участника из недавно замеченных в отслеживаемых чатах · страница {page + 1}/{page_count}. После выбора четыре реакции будут ставиться только на его новые сообщения во всех чатах аккаунта.",
+            rows, message_id,
+        )
 
     async def _run_agent_question(self, chat_id: int, question: str, source_message_id: int,
                                   scope_peer_id: int | None = None):
@@ -1441,6 +1512,60 @@ class SecretaryService:
                 self.agent_waiting_for_question = False
                 self.agent_question_scope_peer = None
                 await self._agent_menu(chat_id, message_id)
+            elif action == "reactions":
+                await self._agent_reactions(chat_id, message_id)
+            elif action == "reaction_targets":
+                try:
+                    await self._agent_reaction_targets(chat_id, message_id, int(parts[2]) if len(parts) == 3 else 0)
+                except Exception as exc:
+                    logger.warning("Secretary Agent reaction candidate lookup failed (%s)", type(exc).__name__)
+                    await self._render_control_panel(chat_id, "Не удалось получить участников. Проверь подключение Telegram-аккаунта.",
+                        [[{"text": "↻ Повторить", "callback_data": "agent:reaction_targets"},
+                          {"text": "⬅️ Реакции", "callback_data": "agent:reactions"}]], message_id)
+            elif action == "reaction_select" and len(parts) in {3, 4}:
+                user_id = int(parts[2])
+                is_candidate = await asyncio.to_thread(AgentSessionStore.is_recent_reaction_sender, self.owner_id, user_id)
+                if not is_candidate:
+                    await self._render_control_panel(chat_id, "Этого пользователя уже нет среди недавно замеченных. Открой список ещё раз.",
+                        [[{"text": "👤 Выбрать пользователя", "callback_data": "agent:reaction_targets"}]], message_id)
+                    return
+                display_name = f"Пользователь {user_id}"
+                try:
+                    page = int(parts[3]) if len(parts) == 4 else 0
+                    candidates = await self.agent_reaction_candidates_handler(page) if self.agent_reaction_candidates_handler else []
+                    display_name = next((str(item["display_name"]) for item in candidates
+                                         if int(item["user_id"]) == user_id), display_name)
+                except Exception as exc:
+                    logger.info("Reaction target label lookup skipped (%s)", type(exc).__name__)
+                await asyncio.to_thread(AgentSessionStore.set_reaction_target, self.owner_id, user_id, display_name)
+                if self.agent_reaction_preferences_changed_handler:
+                    self.agent_reaction_preferences_changed_handler()
+                await self._agent_reactions(chat_id, message_id)
+            elif action == "reaction_target_clear":
+                await asyncio.to_thread(AgentSessionStore.set_reaction_target, self.owner_id, None)
+                if self.agent_reaction_preferences_changed_handler:
+                    self.agent_reaction_preferences_changed_handler()
+                await self._agent_reactions(chat_id, message_id)
+            elif action in {"reaction_target_toggle", "reaction_owner_toggle"}:
+                feature = "target" if action == "reaction_target_toggle" else "owner"
+                preferences = await asyncio.to_thread(AgentSessionStore.reaction_preferences, self.owner_id)
+                key = "target_enabled" if feature == "target" else "owner_enabled"
+                enabled = not bool(preferences.get(key))
+                if enabled and not self.settings.agent_allow_reactions:
+                    await self._render_control_panel(chat_id,
+                        "Отправка реакций выключена настройкой Render. Сначала включи AGENT_ALLOW_REACTIONS=1.",
+                        [[{"text": "⬅️ Реакции", "callback_data": "agent:reactions"}]], message_id)
+                    return
+                try:
+                    await asyncio.to_thread(AgentSessionStore.set_reaction_feature, self.owner_id, feature, enabled)
+                except ValueError as exc:
+                    await self._render_control_panel(chat_id, str(exc),
+                        [[{"text": "👤 Выбрать пользователя", "callback_data": "agent:reaction_targets"},
+                          {"text": "⬅️ Реакции", "callback_data": "agent:reactions"}]], message_id)
+                    return
+                if self.agent_reaction_preferences_changed_handler:
+                    self.agent_reaction_preferences_changed_handler()
+                await self._agent_reactions(chat_id, message_id)
             elif action == "new":
                 if self._agent_preflight_message():
                     await self._agent_menu(chat_id, message_id)
@@ -1512,7 +1637,7 @@ class SecretaryService:
                     "Задача возвращена в очередь." if retried else "Эту задачу уже нельзя повторить.",
                     [[{"text": "📋 Задачи", "callback_data": "agent:tasks"},
                       {"text": "🤖 Агент", "callback_data": "agent:menu"}]], message_id)
-            elif action in {"groups", "groups_page", "group", "group_settings", "monitor", "auto_analysis", "auto_memory", "auto_reply", "auto_reactions", "archive_mode", "backfill", "backfill_custom", "backfill_days", "backfill_run", "archive", "archive_page", "archive_set", "archive_clear", "memory"} and self._agent_preflight_message():
+            elif action in {"groups", "groups_page", "group", "group_settings", "monitor", "auto_analysis", "auto_memory", "auto_reply", "archive_mode", "backfill", "backfill_custom", "backfill_days", "backfill_run", "archive", "archive_page", "archive_set", "archive_clear", "memory"} and self._agent_preflight_message():
                 await self._agent_menu(chat_id, message_id)
             elif action == "groups" and self.agent_groups_handler:
                 self.agent_backfill_waiting_peer = None
@@ -1542,20 +1667,17 @@ class SecretaryService:
                     logger.warning("Secretary Agent monitor toggle failed (%s)", type(exc).__name__)
                     await self._render_control_panel(chat_id, f"Не удалось изменить мониторинг: {str(exc)[:250]}",
                         [[{"text": "👥 Повторить", "callback_data": "agent:groups"}]], message_id)
-            elif action in {"auto_analysis", "auto_memory", "auto_reply", "auto_reactions"} and len(parts) in {3, 4} and self.agent_group_action_toggle_handler:
+            elif action in {"auto_analysis", "auto_memory", "auto_reply"} and len(parts) in {3, 4} and self.agent_group_action_toggle_handler:
                 try:
                     enabled = await self.agent_group_action_toggle_handler(
-                        int(parts[2]), {"auto_analysis": "analysis", "auto_memory": "memory", "auto_reply": "reply",
-                                        "auto_reactions": "reactions"}[action],
+                        int(parts[2]), {"auto_analysis": "analysis", "auto_memory": "memory", "auto_reply": "reply"}[action],
                     )
                     title = {"auto_analysis": "Автоматический анализ", "auto_reply": "Автоответы",
-                             "auto_reactions": "Реакции на каждое новое сообщение",
                              "auto_memory": "Автоматическое обновление памяти"}[action]
                     extra = {
                         "auto_analysis": " Сообщения анализируются пакетами через SIWC; лимит агента действует отдельно от лимитов ChatGPT.",
                         "auto_memory": " Память обновляется из подтверждённых сообщениями фактов группы; максимум одна новая запись на группу в сутки. Записи хранятся в Telegram-архиве с ID источников.",
                         "auto_reply": " Бот сам решает, когда ответ уместен; не более 5 ответов в сутки и минимум 10 минут между ними.",
-                        "auto_reactions": " На каждое новое сообщение после включения ставится одна реакция из пула 💩 💊 💀 🤮; старые сообщения не обрабатываются.",
                     }[action]
                     await self._agent_group_settings(chat_id, message_id, int(parts[2]), int(parts[3]) if len(parts) == 4 else 0)
                 except Exception as exc:

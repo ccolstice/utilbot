@@ -4190,11 +4190,20 @@ async def _secretary_agent_toggle_group_action(chat_id: int, action: str) -> boo
             raise RuntimeError("Для хранения памяти сначала подключи приватный архив.")
     if action == "reply" and not settings.agent_allow_replies:
         raise RuntimeError("Автоответы отключены общим флагом AGENT_ALLOW_REPLIES в Render.")
-    if action == "reactions" and not settings.agent_allow_reactions:
-        raise RuntimeError("Реакции отключены общим флагом AGENT_ALLOW_REACTIONS в Render.")
     return await asyncio.to_thread(
         AgentSessionStore.toggle_group_action, settings.secretary_owner_user_id, int(chat_id), action,
     )
+
+
+async def _secretary_agent_reaction_candidates(page: int = 0) -> list[dict[str, Any]]:
+    page_size = 10
+    return await telethon_readonly_poc.recent_reaction_candidates(
+        settings.secretary_owner_user_id, page_size, max(0, int(page)) * page_size,
+    )
+
+
+def _secretary_agent_reaction_preferences_changed() -> None:
+    telethon_readonly_poc.wake_monitor_for_reaction_change()
 
 
 async def _secretary_agent_archive_modes() -> dict[int, str]:
@@ -4285,6 +4294,8 @@ async def main():
             agent_monitor_toggle_handler=_secretary_agent_toggle_monitor,
             agent_group_action_modes_handler=_secretary_agent_group_action_modes,
             agent_group_action_toggle_handler=_secretary_agent_toggle_group_action,
+            agent_reaction_candidates_handler=_secretary_agent_reaction_candidates,
+            agent_reaction_preferences_changed_handler=_secretary_agent_reaction_preferences_changed,
             agent_archive_groups_handler=_secretary_agent_archive_groups,
             agent_archive_config_handler=_secretary_agent_archive_config,
             agent_archive_clear_handler=_secretary_agent_archive_clear,
