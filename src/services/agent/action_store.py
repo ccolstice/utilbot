@@ -5,64 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from datetime import datetime, timezone
-
 from src.db.database import get_connection
 
 
 class AgentActionStore:
     ALLOWED = {"reply", "reaction"}
-
-    @staticmethod
-    def create_auto_reply(owner_user_id: int, peer_id: int, source_message_id: int,
-                          payload: dict, *, max_per_day: int = 5, cooldown_seconds: int = 600) -> dict:
-        canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-        key = hashlib.sha256(
-            f"{int(owner_user_id)}:auto_reply:{int(peer_id)}:{int(source_message_id)}:{digest}".encode("utf-8")
-        ).hexdigest()[:32]
-        now = time.time()
-        day_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-        conn = get_connection()
-        try:
-            prior = conn.execute(
-                "SELECT * FROM agent_actions WHERE idempotency_key=?", (key,),
-            ).fetchone()
-            if prior:
-                return {"status": str(prior["status"]), "idempotency_key": key, "duplicate": True}
-            group = conn.execute(
-                "SELECT auto_reply, enabled, monitor_enabled FROM agent_groups WHERE owner_user_id=? AND peer_id=?",
-                (int(owner_user_id), int(peer_id)),
-            ).fetchone()
-            if not group or not all(bool(group[name]) for name in ("auto_reply", "enabled", "monitor_enabled")):
-                return {"status": "disabled"}
-            count = conn.execute(
-                """SELECT COUNT(*) AS n FROM agent_actions WHERE owner_user_id=? AND source_peer_id=?
-                   AND action_type='auto_reply' AND created_at>=? AND status IN ('proposed','sending','sent','uncertain')""",
-                (int(owner_user_id), int(peer_id), day_start),
-            ).fetchone()
-            if int(count["n"] or 0) >= max(1, min(int(max_per_day), 5)):
-                return {"status": "daily_limit"}
-            recent = conn.execute(
-                """SELECT MAX(created_at) AS latest FROM agent_actions WHERE owner_user_id=? AND source_peer_id=?
-                   AND action_type='auto_reply' AND status IN ('proposed','sending','sent','uncertain')""",
-                (int(owner_user_id), int(peer_id)),
-            ).fetchone()
-            latest = recent["latest"] if recent else None
-            if latest is not None and now - float(latest) < max(600, int(cooldown_seconds)):
-                return {"status": "cooldown"}
-            conn.execute(
-                """INSERT INTO agent_actions
-                   (idempotency_key, owner_user_id, action_type, source_peer_id, source_message_id,
-                    payload_json, payload_hash, status, expires_at, created_at, updated_at)
-                   VALUES (?, ?, 'auto_reply', ?, ?, ?, ?, 'proposed', ?, ?, ?)""",
-                (key, int(owner_user_id), int(peer_id), int(source_message_id), canonical, digest,
-                 now + 900, now, now),
-            )
-            conn.commit()
-            return {"status": "proposed", "idempotency_key": key, "duplicate": False}
-        finally:
-            conn.close()
 
     @staticmethod
     def create_proposal(owner_user_id: int, action_type: str, peer_id: int,

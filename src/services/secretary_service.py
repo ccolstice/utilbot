@@ -685,20 +685,21 @@ class SecretaryService:
             request_budget_enabled = await asyncio.to_thread(AgentSessionStore.request_budget_enabled)
             budget_label = "вкл" if request_budget_enabled else "выкл"
             status = ("Личный агент · выбери раздел кнопками ниже.\n"
-                      f"Автосводки: {'вкл' if digest_enabled else 'выкл'} · лимит запросов: {budget_label} · {archive_status}")
+                      f"Сводки за вчера: {'вкл' if digest_enabled else 'выкл'} · лимит запросов: {budget_label} · {archive_status}\n"
+                      "Сводки собирают обсуждения, помеченные ИИ как DIGEST, и отправляют их в архив.")
             rows = [
                 [{"text": "📝 Новая задача", "callback_data": "agent:new"},
                  {"text": "👥 Группы", "callback_data": "agent:groups"}],
                 [{"text": "📋 Задачи", "callback_data": "agent:tasks"},
                  {"text": "📚 Архив", "callback_data": "agent:archive"}],
                 [{"text": "💞 Реакции", "callback_data": "agent:reactions"}],
-                [{"text": "🧠 Память и действия", "callback_data": "agent:memory"},
+                [{"text": "🧠 Память агента", "callback_data": "agent:memory"},
                  {"text": "❔ HELP", "callback_data": "agent:help"}],
                 [{"text": f"🗓 Сводки: {'вкл' if digest_enabled else 'выкл'}",
                   "callback_data": "agent:digest_toggle"},
                  {"text": f"⏱ Лимит: {'выключить' if request_budget_enabled else 'включить'}",
                   "callback_data": "agent:request_budget_toggle"}],
-                [{"text": "🧹 Данные и Telegram-сессия", "callback_data": "agent:data"}],
+                [{"text": "🧹 Данные и подключение", "callback_data": "agent:data"}],
                 [{"text": "🏠 Главное меню", "callback_data": "hist:menu"}],
             ]
         stop_label = "▶️ Возобновить агента" if self.agent_emergency_stopped else "🛑 Аварийно остановить агента"
@@ -743,14 +744,15 @@ class SecretaryService:
             "Коротко о кнопках\n\n"
             "• Новая задача — вопрос по одной выбранной группе или по всем подключённым.\n"
             "• Группы — подключить чаты и отдельно включить мониторинг.\n"
-            "• Мониторинг нужен для фоновых режимов. Автоанализ разбирает новые сообщения; автопамять сохраняет факты и решения.\n"
-            "• Автоответ пишет в группу от твоего аккаунта. В разделе «Реакции» можно выбрать одного пользователя для 💩💊💀🤮 и отдельно включить милые реакции только на свои сообщения.\n"
-            "• Архив: выкл. / важное / всё. «Важное» копирует конкретные факты и срочное; обсуждения идут в сводку. «Всё» копирует каждое сообщение.\n"
+            "• Мониторинг получает новые сообщения. Без него групповые фоновые режимы не работают.\n"
+            "• Автоанализ классифицирует сообщения: HIGH присылает уведомление, SAVE/HIGH копируются в архив при режиме «Важное», DIGEST может попасть в дневную сводку.\n"
+            "• Автопамять ищет устойчивые факты и решения и записывает их как заметки агента в подключённый Telegram-архив; максимум одна новая заметка на группу в сутки. Это не копия всей переписки.\n"
+            "• Архив «Важное» копирует только SAVE и HIGH. Обычные обсуждения и DIGEST отдельными сообщениями не копируются; «Всё» копирует каждое новое сообщение.\n"
             "• Загрузить историю — копирует старые сообщения в архив без AI-анализа.\n"
             "• Автосводки — дневные итоги сообщений с меткой DIGEST.\n"
             "• Реакции работают только в выбранных чатах с включённым мониторингом и при AGENT_ALLOW_REACTIONS=1.\n"
-            "• Память и действия — заметки и подтверждение предложенных ответов/реакций; без подтверждения ручное действие не отправляется.\n"
-            "• Данные и Telegram-сессия — удалить архивные данные или отозвать доступ аккаунта.\n\n"
+            "• «Память агента» — твои заметки, темы интереса и объяснение автопамяти.\n"
+            "• «Данные и подключение» — удалить данные группы/агента либо отозвать подключённые Telegram-сессии.\n\n"
             "Для большого периода выбери конкретную группу и задай короткий вопрос. Агент ограничивает число чтений, чтобы задача не зациклилась."
         )
         await self._render_control_panel(chat_id, text, [
@@ -802,13 +804,11 @@ class SecretaryService:
         rows = [
             [{"text": f"👁 Мониторинг: {'вкл' if monitoring else 'выкл'}",
               "callback_data": f"agent:monitor:{peer_id}:{page}"}],
-            [{"text": f"🧠 Автоанализ: {'вкл' if actions.get('auto_analysis') else 'выкл'}",
+            [{"text": f"🧠 Анализ сообщений: {'вкл' if actions.get('auto_analysis') else 'выкл'}",
               "callback_data": f"agent:auto_analysis:{peer_id}:{page}"}],
-            [{"text": f"📚 Автопамять: {'вкл' if actions.get('auto_memory') else 'выкл'}",
-              "callback_data": f"agent:auto_memory:{peer_id}:{page}"}],
-            [{"text": f"💬 Автоответ: {'вкл' if actions.get('auto_reply') else 'выкл'}",
-              "callback_data": f"agent:auto_reply:{peer_id}:{page}"}],
-            [{"text": f"📚 Режим архива: {mode_label}",
+            [{"text": f"📚 Автопамять: {'вкл' if actions.get('auto_memory') else 'выкл'} · что это?",
+              "callback_data": f"agent:auto_memory_info:{peer_id}:{page}"}],
+            [{"text": f"🗂 Сохранение сообщений: {mode_label}",
               "callback_data": f"agent:archive_mode:{peer_id}:{page}"}],
         ]
         if archive_config:
@@ -819,9 +819,47 @@ class SecretaryService:
         rows.append([{"text": "⬅️ К группам", "callback_data": f"agent:groups_page:{page}"}])
         monitor_note = ("Мониторинг включён." if monitoring else
                         "Мониторинг выключен; при выключении фоновые режимы сбрасываются. Включи мониторинг, затем нужные режимы.")
-        status = (f"⚙️ {title}\n\n{monitor_note} Автоответ работает только при включённом мониторинге. Реакции настраиваются отдельно в Агент → Реакции.\n"
-                  f"Архивная группа: {archive_config['archive_title'] if archive_config else 'не подключена'}. "
-                  "Сначала подключи её через Агент → Архив, затем выбери режим архивации.")
+        archive_title = archive_config['archive_title'] if archive_config else 'не подключена'
+        status = (
+            f"⚙️ {title}\n\n{monitor_note}\n\n"
+            "АНАЛИЗ — разбирает новые сообщения через ИИ. HIGH = срочное уведомление; SAVE = сохранить отдельное сообщение; DIGEST = тема для дневной сводки; IGNORE = пропустить.\n\n"
+            "АВТОПАМЯТЬ — нажми её, чтобы сначала посмотреть объяснение и решить, включать ли сохранение фактов из этой группы.\n\n"
+            "СОХРАНЕНИЕ: «важное» копирует только сообщения с метками SAVE или HIGH. DIGEST не копируется по одному, а может войти в сводку. «всё» копирует каждое новое сообщение.\n\n"
+            f"Куда сохранять: {archive_title}. Для памяти, режимов архива и сводок нужна подключённая архивная группа. "
+            "Реакции настраиваются отдельно: Агент → Реакции."
+        )
+        await self._render_control_panel(chat_id, status, rows, message_id)
+
+    async def _agent_auto_memory_info(self, chat_id: int, message_id: int | None,
+                                     peer_id: int, page: int = 0):
+        groups = await self.agent_groups_handler() if self.agent_groups_handler else []
+        group = next((item for item in groups if int(item[0]) == int(peer_id) and item[2]), None)
+        if not group:
+            await self._agent_groups_page(chat_id, message_id, page)
+            return
+        modes = await self.agent_group_action_modes_handler() if self.agent_group_action_modes_handler else {}
+        enabled = bool(modes.get(int(peer_id), {}).get("auto_memory"))
+        archive = await self.agent_archive_config_handler() if self.agent_archive_config_handler else None
+        _peer_id, title, _selected, monitoring = group
+        status = (
+            f"📚 Автопамять группы «{title}» сейчас {'включена' if enabled else 'выключена'}.\n\n"
+            "Что она делает: ИИ иногда находит в новых сообщениях устойчивый факт или принятое решение и сохраняет короткую заметку. "
+            "Не больше одной новой заметки в сутки. Это не копия сообщений и не полный архив переписки.\n\n"
+            f"Куда: в подключённую приватную архивную группу ({archive['archive_title'] if archive else 'архив пока не подключён'}). "
+            "Позже агент может учитывать эти заметки в ответах.\n\n"
+            f"Для работы нужен мониторинг: {'включён' if monitoring else 'выключен'}. "
+            "Если не хочешь, чтобы агент сам создавал такие заметки, просто оставь функцию выключенной."
+        )
+        rows = []
+        if enabled:
+            rows.append([{"text": "⏸ Выключить автопамять", "callback_data": f"agent:auto_memory_set:{peer_id}:0:{page}"}])
+        elif archive:
+            rows.append([{"text": "✅ Включить автопамять", "callback_data": f"agent:auto_memory_set:{peer_id}:1:{page}"}])
+        else:
+            rows.append([{"text": "➕ Сначала подключить архив", "callback_data": "agent:archive"}])
+        rows.extend([
+            [{"text": "Не надо · назад", "callback_data": f"agent:group_settings:{peer_id}:{page}"}],
+        ])
         await self._render_control_panel(chat_id, status, rows, message_id)
 
     async def _agent_reactions(self, chat_id: int, message_id: int | None = None):
@@ -1637,7 +1675,7 @@ class SecretaryService:
                     "Задача возвращена в очередь." if retried else "Эту задачу уже нельзя повторить.",
                     [[{"text": "📋 Задачи", "callback_data": "agent:tasks"},
                       {"text": "🤖 Агент", "callback_data": "agent:menu"}]], message_id)
-            elif action in {"groups", "groups_page", "group", "group_settings", "monitor", "auto_analysis", "auto_memory", "auto_reply", "archive_mode", "backfill", "backfill_custom", "backfill_days", "backfill_run", "archive", "archive_page", "archive_set", "archive_clear", "memory"} and self._agent_preflight_message():
+            elif action in {"groups", "groups_page", "group", "group_settings", "monitor", "auto_analysis", "auto_memory_info", "auto_memory_set", "archive_mode", "backfill", "backfill_custom", "backfill_days", "backfill_run", "archive", "archive_page", "archive_set", "archive_clear", "memory", "memory_about", "memory_add", "memory_interests", "memory_actions"} and self._agent_preflight_message():
                 await self._agent_menu(chat_id, message_id)
             elif action == "groups" and self.agent_groups_handler:
                 self.agent_backfill_waiting_peer = None
@@ -1667,32 +1705,48 @@ class SecretaryService:
                     logger.warning("Secretary Agent monitor toggle failed (%s)", type(exc).__name__)
                     await self._render_control_panel(chat_id, f"Не удалось изменить мониторинг: {str(exc)[:250]}",
                         [[{"text": "👥 Повторить", "callback_data": "agent:groups"}]], message_id)
-            elif action in {"auto_analysis", "auto_memory", "auto_reply"} and len(parts) in {3, 4} and self.agent_group_action_toggle_handler:
+            elif action in {"auto_analysis", "auto_memory_info", "auto_memory_set"} and len(parts) in {3, 4, 5} and self.agent_group_action_toggle_handler:
                 try:
-                    enabled = await self.agent_group_action_toggle_handler(
-                        int(parts[2]), {"auto_analysis": "analysis", "auto_memory": "memory", "auto_reply": "reply"}[action],
-                    )
-                    title = {"auto_analysis": "Автоматический анализ", "auto_reply": "Автоответы",
-                             "auto_memory": "Автоматическое обновление памяти"}[action]
-                    extra = {
-                        "auto_analysis": " Сообщения анализируются пакетами через SIWC; лимит агента действует отдельно от лимитов ChatGPT.",
-                        "auto_memory": " Память обновляется из подтверждённых сообщениями фактов группы; максимум одна новая запись на группу в сутки. Записи хранятся в Telegram-архиве с ID источников.",
-                        "auto_reply": " Бот сам решает, когда ответ уместен; не более 5 ответов в сутки и минимум 10 минут между ними.",
-                    }[action]
-                    await self._agent_group_settings(chat_id, message_id, int(parts[2]), int(parts[3]) if len(parts) == 4 else 0)
+                    peer_id = int(parts[2])
+                    page = int(parts[-1]) if len(parts) >= 4 else 0
+                    if action == "auto_memory_info":
+                        await self._agent_auto_memory_info(chat_id, message_id, peer_id, page)
+                    elif action == "auto_memory_set":
+                        desired = parts[3] == "1"
+                        modes = await self.agent_group_action_modes_handler() if self.agent_group_action_modes_handler else {}
+                        current = bool(modes.get(peer_id, {}).get("auto_memory"))
+                        archive = await self.agent_archive_config_handler() if self.agent_archive_config_handler else None
+                        if desired and not archive:
+                            await self._render_control_panel(chat_id,
+                                "Автопамять не включена: сначала подключи группу для архива. Туда будут записываться найденные заметки.",
+                                [[{"text": "➕ Подключить архив", "callback_data": "agent:archive"},
+                                  {"text": "⬅️ Назад", "callback_data": f"agent:auto_memory_info:{peer_id}:{page}"}]], message_id)
+                            return
+                        if desired != current:
+                            await self.agent_group_action_toggle_handler(peer_id, "memory")
+                        await self._agent_group_settings(chat_id, message_id, peer_id, page)
+                    else:
+                        await self.agent_group_action_toggle_handler(peer_id, "analysis")
+                        await self._agent_group_settings(chat_id, message_id, peer_id, page)
                 except Exception as exc:
                     logger.warning("Secretary Agent group action toggle failed (%s)", type(exc).__name__)
                     await self._render_control_panel(chat_id, f"Не включено: {str(exc)[:300]}",
-                        [[{"text": "⚙️ Настройки группы", "callback_data": f"agent:group_settings:{parts[2]}:{parts[3] if len(parts) == 4 else 0}"},
+                        [[{"text": "⚙️ Настройки группы", "callback_data": f"agent:group_settings:{parts[2]}:{parts[-1] if len(parts) >= 4 else 0}"},
                           {"text": "⬅️ Группы", "callback_data": "agent:groups"}]], message_id)
             elif action == "archive_mode" and len(parts) in {3, 4} and self.agent_archive_mode_set_handler:
                 try:
                     modes = await self.agent_archive_modes_handler() if self.agent_archive_modes_handler else {}
                     current = modes.get(int(parts[2]), "none")
                     next_mode = {"none": "important", "important": "all", "all": "none"}.get(current, "important")
+                    if next_mode != "none" and self.agent_archive_config_handler and not await self.agent_archive_config_handler():
+                        await self._render_control_panel(
+                            chat_id,
+                            "Режим сохранения не включён: сначала подключи приватную Telegram-группу для архива. "
+                            "Иначе сообщения будут анализироваться, но сохранять их будет некуда.",
+                            [[{"text": "➕ Подключить архив", "callback_data": "agent:archive"},
+                              {"text": "⚙️ Настройки группы", "callback_data": f"agent:group_settings:{parts[2]}:{parts[3] if len(parts) == 4 else 0}"}]], message_id)
+                        return
                     await self.agent_archive_mode_set_handler(int(parts[2]), next_mode)
-                    label = {"important": "только полезные (классификация ИИ)",
-                             "all": "все новые сообщения", "none": "выключен"}[next_mode]
                     await self._agent_group_settings(chat_id, message_id, int(parts[2]), int(parts[3]) if len(parts) == 4 else 0)
                 except Exception as exc:
                     logger.warning("Secretary Agent archive mode update failed (%s)", type(exc).__name__)
@@ -1793,8 +1847,38 @@ class SecretaryService:
                         [[{"text": "⬅️ Агент", "callback_data": "agent:menu"}]], message_id)
             elif action == "memory":
                 await self._render_control_panel(chat_id,
-                    "Добавить долговременную заметку:\n/agentremember <group|user|topic|general> <ключ> | <текст>\n\nНастроить важные тебе темы:\n/agentinterests <список тем>\n\nПример:\n/agentremember general default | Проект развёрнут в одном сервисе UtilBot.\n/agentinterests SIWC, Telegram, UtilBot\n\nРучные ответы и реакции требуют подтверждения владельца. Автоматические ответы и реакции включаются отдельно в настройках выбранной группы; обновление памяти хранится в приватном архиве.",
-                    [[{"text": "⬅️ Агент", "callback_data": "agent:menu"}]], message_id)
+                    "🧠 Память агента\n\nВыбери, что хочешь сделать. Это заметки для ответов агента, а не копия переписки.",
+                    [[{"text": "➕ Добавить заметку", "callback_data": "agent:memory_add"}],
+                     [{"text": "🏷️ Настроить темы интереса", "callback_data": "agent:memory_interests"}],
+                [{"text": "❔ Что такое память?", "callback_data": "agent:memory_about"}],
+                [{"text": "✋ Как работают подтверждения?", "callback_data": "agent:memory_actions"}],
+                     [{"text": "⬅️ Назад", "callback_data": "agent:menu"}]], message_id)
+            elif action == "memory_about":
+                await self._render_control_panel(chat_id,
+                    "Память — короткие факты, которые агент может учитывать в будущих ответах. Например, важная особенность проекта.\n\n"
+                    "Ручную заметку добавляешь ты сам. Автопамять в настройках группы может сама добавить найденный факт или решение (не больше одной записи в сутки на группу).\n\n"
+                    "Заметки хранятся в подключённой приватной группе Telegram. Это не архив сообщений и не полный бэкап переписки.",
+                    [[{"text": "➕ Добавить заметку", "callback_data": "agent:memory_add"}],
+                     [{"text": "⬅️ Память агента", "callback_data": "agent:memory"}]], message_id)
+            elif action == "memory_add":
+                await self._render_control_panel(chat_id,
+                    "Чтобы добавить заметку, отправь команду в таком виде:\n\n"
+                    "/agentremember general default | текст заметки\n\n"
+                    "Например:\n/agentremember general default | Проект развёрнут в одном сервисе UtilBot.\n\n"
+                    "Нужна подключённая приватная группа для архива. Если передумал — нажми «Назад».",
+                    [[{"text": "⬅️ Назад", "callback_data": "agent:memory"}]], message_id)
+            elif action == "memory_interests":
+                await self._render_control_panel(chat_id,
+                    "Чтобы настроить темы, отправь:\n\n/agentinterests список тем через запятую\n\n"
+                    "Например:\n/agentinterests SIWC, Telegram, UtilBot\n\n"
+                    "Это помогает агенту понять, какие темы тебе важны. Само по себе не включает архивирование. Если передумал — нажми «Назад».",
+                    [[{"text": "⬅️ Назад", "callback_data": "agent:memory"}]], message_id)
+            elif action == "memory_actions":
+                await self._render_control_panel(chat_id,
+                    "Агент не отправляет сообщения автоматически — эта функция удалена.\n\n"
+                    "Если во время твоей ручной задачи он подготовит ответ или реакцию, пришлёт отдельный черновик. "
+                    "Нажатие «Подтвердить отправку» выполнит действие; «Отклонить» отклонит предложение.",
+                    [[{"text": "⬅️ Назад", "callback_data": "agent:memory"}]], message_id)
             elif action == "help":
                 await self._agent_help(chat_id, message_id)
             elif action == "data":
@@ -1807,7 +1891,10 @@ class SecretaryService:
                     [{"text": "⬅️ Агент", "callback_data": "agent:menu"}],
                 ])
                 await self._render_control_panel(chat_id,
-                    "Очистка группы удалит зарегистрированные копии в приватном архиве, автопамять с ключом этой группы, сводки и метаданные агента; исходная группа и её сообщения не затрагиваются. Полная очистка удалит все данные агента и завершит его Telegram-сессию. Отзыв сессии остановит мониторинг, но сохранит архив и заметки.",
+                    "🧹 Удалить данные группы — удалит известные копии этой группы из приватного архива, её заметки и сводки. Исходные сообщения в Telegram-группе останутся.\n\n"
+                    "🗑 Очистить все данные агента — удалит архивные копии, заметки, сводки, задачи, настройки и сохранённые сессии.\n\n"
+                    "🔐 Отозвать Telegram-сессию — отключит аккаунт агента и остановит мониторинг, но сохранит архив и заметки. Это не удаляет аккаунт Telegram.\n\n"
+                    "Сначала проверь, что выбрано: очистка данных необратима.",
                     rows, message_id)
             elif action == "data_group_confirm" and len(parts) == 3:
                 peer_id = int(parts[2])

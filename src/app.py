@@ -4188,8 +4188,6 @@ async def _secretary_agent_toggle_group_action(chat_id: int, action: str) -> boo
             AgentArchiveStore.get_config, settings.secretary_owner_user_id,
         ) is None:
             raise RuntimeError("Для хранения памяти сначала подключи приватный архив.")
-    if action == "reply" and not settings.agent_allow_replies:
-        raise RuntimeError("Автоответы отключены общим флагом AGENT_ALLOW_REPLIES в Render.")
     return await asyncio.to_thread(
         AgentSessionStore.toggle_group_action, settings.secretary_owner_user_id, int(chat_id), action,
     )

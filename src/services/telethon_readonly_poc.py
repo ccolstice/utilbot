@@ -910,8 +910,6 @@ class TelethonReadonlyPoc:
                         "group": str(getattr(entities[peer_id], "title", "Группа")),
                         "sender_id": sender_id,
                         "text": (message.message or "[сообщение без текста]").strip(),
-                        "allow_auto_reply": bool(action_modes.get(peer_id, {}).get("auto_reply")) and
-                                            bool(self._settings.agent_allow_replies),
                         "allow_auto_memory": bool(action_modes.get(peer_id, {}).get("auto_memory")),
                     })
             missing = set(items) - set(valid_items)
@@ -976,15 +974,6 @@ class TelethonReadonlyPoc:
                 continue
             if label == "HIGH":
                 high_by_group.setdefault(peer_id, []).append(message_id)
-            reply_text = str(item.get("reply_text") or "").strip()
-            if reply_text and bool(action_modes.get(peer_id, {}).get("auto_reply")) and self._settings.agent_allow_replies:
-                try:
-                    result = await self._send_automatic_reply(owner_id, peer_id, message_id, reply_text)
-                    if result not in {"sent", "already_sent", "disabled", "daily_limit", "cooldown"}:
-                        logger.warning("Agent automatic reply was not sent (%s)", result)
-                except Exception as exc:
-                    logger.warning("Agent automatic reply failed (%s)", type(exc).__name__)
-
         if self._notification_sender is not None:
             for peer_id, message_ids in high_by_group.items():
                 allowed = await asyncio.to_thread(
@@ -1006,50 +995,6 @@ class TelethonReadonlyPoc:
                     )
                 except Exception as exc:
                     logger.warning("Agent HIGH notification failed (%s)", type(exc).__name__)
-
-    async def _send_automatic_reply(self, owner_id: int, peer_id: int, message_id: int, text: str) -> str:
-        policy = ActionPolicy(
-            agent_enabled=self._settings.agent_enabled and self.enabled,
-            allow_replies=self._settings.agent_allow_replies,
-        )
-        try:
-            policy.require("send_message", autonomous=True)
-        except PermissionError:
-            return "disabled"
-        await self._require_agent_active()
-        text = " ".join((text or "").split())[:600]
-        if not text:
-            return "empty"
-        created = await asyncio.to_thread(
-            AgentActionStore.create_auto_reply, owner_id, peer_id, message_id, {"text": text},
-            max_per_day=5, cooldown_seconds=600,
-        )
-        if created["status"] == "sent":
-            return "already_sent"
-        if created["status"] != "proposed":
-            return str(created["status"])
-        action_id = str(created["idempotency_key"])
-        claimed = await asyncio.to_thread(AgentActionStore.claim_for_send, action_id, owner_id)
-        if claimed["status"] != "claimed":
-            return str(claimed["status"])
-        client = await self._client_for_feature("replies")
-        try:
-            await self._require_agent_active()
-            if not await self._ensure_owner_session(client):
-                raise RuntimeError("Telegram account is not authorized.")
-            account_dialogs = self._dialogs_for(client)
-            entity = account_dialogs.get(peer_id)
-            if entity is None:
-                entity = await client.get_entity(peer_id)
-                account_dialogs[peer_id] = entity
-            sent = await client.send_message(entity, text, reply_to=message_id)
-            await asyncio.to_thread(AgentActionStore.finish, action_id, "sent", int(sent.id))
-            return "sent"
-        except Exception as exc:
-            # Never retry an ambiguous Telegram send: the remote side may have accepted it.
-            await asyncio.to_thread(AgentActionStore.finish, action_id, "uncertain")
-            logger.warning("Automatic group reply has uncertain result (%s)", type(exc).__name__)
-            return "uncertain"
 
     async def process_reaction_batch(self, owner_id: int) -> None:
         policy = ActionPolicy(
