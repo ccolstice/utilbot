@@ -22,6 +22,11 @@ from src.db.database import DATABASE_BACKEND, get_connection
 from src.services.chatgpt_ai_service import ChatGptAiService
 from src.services.agent.task_store import AgentTaskStore
 from src.services.agent.session_store import AgentSessionStore, decode_session_key
+from src.services.agent.reaction_emoji import (
+    DEFAULT_OWNER_REACTIONS,
+    DEFAULT_TARGET_REACTIONS,
+    parse_reaction_emoji_list,
+)
 from src.services.agent.budget import AgentBudgetExceeded
 
 logger = logging.getLogger(__name__)
@@ -218,6 +223,7 @@ class SecretaryService:
         self.agent_reaction_candidates_handler = agent_reaction_candidates_handler
         self.agent_reaction_preferences_changed_handler = agent_reaction_preferences_changed_handler
         self.agent_waiting_for_question = False
+        self.agent_waiting_for_reaction_emoji: str | None = None
         self.agent_question_scope_peer: int | None = None
         self.agent_backfill_waiting_peer: int | None = None
         self.agent_emergency_stopped = False
@@ -868,14 +874,16 @@ class SecretaryService:
         target_name = preferences.get("target_name") or (f"ID {target_id}" if target_id else "не выбран")
         target_on = bool(preferences.get("target_enabled"))
         owner_on = bool(preferences.get("owner_enabled"))
+        target_emojis = tuple(preferences.get("target_emojis") or DEFAULT_TARGET_REACTIONS)
+        owner_emojis = tuple(preferences.get("owner_emojis") or DEFAULT_OWNER_REACTIONS)
         policy_note = ("Разрешены в Render." if self.settings.agent_allow_reactions else
                        "Сейчас выключены в Render: для отправки нужно AGENT_ALLOW_REACTIONS=1.")
         status = (
             "💞 Реакции\n\n"
             f"На пользователя: {'вкл' if target_on else 'выкл'} · {target_name}\n"
-            "Пул: 💩 💊 💀 🤮 · только сообщения выбранного пользователя.\n\n"
+            f"Эмодзи: {' '.join(target_emojis)} · только сообщения выбранного пользователя.\n\n"
             f"На твои сообщения: {'вкл' if owner_on else 'выкл'}\n"
-            "Пул: 🥰 😍 😘 💖 💕 🫶 ✨ · случайная реакция на каждое новое твоё сообщение.\n\n"
+            f"Эмодзи: {' '.join(owner_emojis)} · случайная реакция на каждое новое твоё сообщение.\n\n"
             "Реакции отслеживаются по новым сообщениям во всех чатах аккаунта. Настроенный приватный архив исключён.\n"
             f"{policy_note}"
         )
@@ -883,9 +891,11 @@ class SecretaryService:
             [{"text": f"{'✅' if target_on else '▫️'} Реакции выбранному пользователю",
               "callback_data": "agent:reaction_target_toggle"}],
             [{"text": "👤 Выбрать пользователя", "callback_data": "agent:reaction_targets"}],
+            [{"text": "🎨 Эмодзи выбранному", "callback_data": "agent:reaction_emojis_target"}],
             [{"text": "🧹 Сбросить пользователя", "callback_data": "agent:reaction_target_clear"}],
             [{"text": f"{'✅' if owner_on else '▫️'} Милые реакции на мои сообщения",
               "callback_data": "agent:reaction_owner_toggle"}],
+            [{"text": "🎨 Эмодзи на мои сообщения", "callback_data": "agent:reaction_emojis_owner"}],
             [{"text": "⬅️ Агент", "callback_data": "agent:menu"}],
         ]
         await self._render_control_panel(chat_id, status, rows, message_id)
@@ -930,7 +940,7 @@ class SecretaryService:
         rows.append([{"text": "⬅️ Реакции", "callback_data": "agent:reactions"}])
         await self._render_control_panel(
             chat_id,
-            f"Выбери участника из недавно замеченных в отслеживаемых чатах · страница {page + 1}/{page_count}. После выбора четыре реакции будут ставиться только на его новые сообщения во всех чатах аккаунта.",
+            f"Выбери участника из недавно замеченных в отслеживаемых чатах · страница {page + 1}/{page_count}. После выбора настроенные эмодзи будут ставиться только на его новые сообщения во всех чатах аккаунта.",
             rows, message_id,
         )
 
@@ -1548,10 +1558,21 @@ class SecretaryService:
                 return
             if action == "menu":
                 self.agent_waiting_for_question = False
+                self.agent_waiting_for_reaction_emoji = None
                 self.agent_question_scope_peer = None
                 await self._agent_menu(chat_id, message_id)
             elif action == "reactions":
+                self.agent_waiting_for_reaction_emoji = None
                 await self._agent_reactions(chat_id, message_id)
+            elif action in {"reaction_emojis_target", "reaction_emojis_owner"}:
+                feature = "target" if action.endswith("target") else "owner"
+                self.agent_waiting_for_reaction_emoji = feature
+                await self._render_control_panel(
+                    chat_id,
+                    "Пришли только эмодзи: каждый с новой строки или все подряд, без запятых. "
+                    "Напиши «сброс», чтобы вернуть исходный список.",
+                    [[{"text": "Отмена", "callback_data": "agent:reactions"}]], message_id,
+                )
             elif action == "reaction_targets":
                 try:
                     await self._agent_reaction_targets(chat_id, message_id, int(parts[2]) if len(parts) == 3 else 0)
@@ -2121,11 +2142,13 @@ class SecretaryService:
                 await self._api("deleteMessage", {"chat_id": chat_id, "message_id": int(message["message_id"])})
         if command == "/start":
             self.agent_waiting_for_question = False
+            self.agent_waiting_for_reaction_emoji = None
             self.agent_backfill_waiting_peer = None
             await self._send_dm_menu(chat_id)
             return
         if command in {"/agent", "🤖 агент"}:
             self.agent_waiting_for_question = False
+            self.agent_waiting_for_reaction_emoji = None
             self.agent_backfill_waiting_peer = None
             await self._agent_menu(chat_id)
             return
@@ -2149,6 +2172,7 @@ class SecretaryService:
             return
         if command == "🏠 меню":
             self.agent_waiting_for_question = False
+            self.agent_waiting_for_reaction_emoji = None
             self.agent_backfill_waiting_peer = None
             await self._send_dm_menu(chat_id)
             return
@@ -2156,6 +2180,10 @@ class SecretaryService:
             self.agent_waiting_for_question = False
             self.agent_backfill_waiting_peer = None
             await self._save_agent_memory_command(chat_id, text)
+            return
+        if command == "/cancel" and self.agent_waiting_for_reaction_emoji is not None:
+            self.agent_waiting_for_reaction_emoji = None
+            await self._agent_reactions(chat_id)
             return
         if command == "/agentinterests":
             value = text.partition(" ")[2].strip()
@@ -2195,6 +2223,26 @@ class SecretaryService:
                     "text": f"Период: {days} дн. Выбери максимальное число сообщений. AI-анализ истории не запускается.",
                     "reply_markup": {"inline_keyboard": rows},
                 })
+            return
+        if self.agent_waiting_for_reaction_emoji is not None and not text.startswith("/"):
+            feature = self.agent_waiting_for_reaction_emoji
+            try:
+                emojis = None if text.strip().casefold() == "сброс" else parse_reaction_emoji_list(text)
+                await asyncio.to_thread(AgentSessionStore.set_reaction_emoji_pool, feature, emojis)
+            except ValueError as exc:
+                await self._api("sendMessage", {
+                    "chat_id": chat_id,
+                    "text": f"{exc}\nПопробуй ещё раз или нажми «Отмена».",
+                    "reply_markup": {"inline_keyboard": [[{"text": "Отмена", "callback_data": "agent:reactions"}]]},
+                })
+                return
+            except Exception as exc:
+                self.agent_waiting_for_reaction_emoji = None
+                logger.warning("Secretary Agent reaction emoji update failed (%s)", type(exc).__name__)
+                await self._api("sendMessage", {"chat_id": chat_id, "text": "Не удалось сохранить список эмодзи."})
+                return
+            self.agent_waiting_for_reaction_emoji = None
+            await self._agent_reactions(chat_id)
             return
         if self.agent_waiting_for_question and not text.startswith("/"):
             self.agent_waiting_for_question = False

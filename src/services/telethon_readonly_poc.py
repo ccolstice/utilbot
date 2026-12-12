@@ -34,12 +34,13 @@ from src.services.agent.classifier import classify_messages
 from src.services.agent.memory_store import AgentMemoryStore, MEMORY_SCOPES
 from src.services.agent.action_store import AgentActionStore
 from src.services.agent.action_policy import AGENT_REACTION_POOL, ActionPolicy
+from src.services.agent.reaction_emoji import DEFAULT_OWNER_REACTIONS, DEFAULT_TARGET_REACTIONS
 from src.services.agent.digest_store import AgentDigestStore
 from src.services.agent.task_store import AgentTaskStore
 
 logger = logging.getLogger(__name__)
-AUTO_REACTION_POOL = AGENT_REACTION_POOL
-OWNER_CUTE_REACTION_POOL = ("🥰", "😍", "😘", "💖", "💕", "🫶", "✨")
+AUTO_REACTION_POOL = DEFAULT_TARGET_REACTIONS
+OWNER_CUTE_REACTION_POOL = DEFAULT_OWNER_REACTIONS
 
 
 class AgentBackfillReconciliationPending(RuntimeError):
@@ -665,7 +666,7 @@ class TelethonReadonlyPoc:
                 raise RuntimeError("Telegram не подтвердил отзыв одной из сессий; локальные сведения сохранены.")
         return True, authorized_any
 
-    async def archive_selected_message(self, peer_id: int, message_id: int) -> dict[str, Any]:
+    async def archive_selected_message(self, peer_id: int, message_id: int, *, include_media: bool = True) -> dict[str, Any]:
         """Copy one selected-group message to the private archive, without blind retries."""
         await self._require_agent_active()
         if isinstance(peer_id, bool) or isinstance(message_id, bool) or int(message_id) <= 0:
@@ -759,7 +760,11 @@ class TelethonReadonlyPoc:
             media_status = "none"
             temp_path: str | None = None
             try:
-                if media is not None and media_size and int(media_size) > self.ARCHIVE_MEDIA_MAX_BYTES:
+                if media is not None and not include_media:
+                    media_status = "metadata_only"
+                    result = await client.send_message(archive_entity, caption, link_preview=False,
+                                                      formatting_entities=marker_entities)
+                elif media is not None and media_size and int(media_size) > self.ARCHIVE_MEDIA_MAX_BYTES:
                     media_status = "too_large"
                     result = await client.send_message(archive_entity, caption, link_preview=False,
                                                       formatting_entities=marker_entities)
@@ -1008,6 +1013,7 @@ class TelethonReadonlyPoc:
         items = await asyncio.to_thread(AgentSessionStore.pending_reaction_messages, owner_id, 10)
         if not items:
             return
+        preferences = await asyncio.to_thread(AgentSessionStore.reaction_preferences, owner_id)
         client = await self._client_for_feature("reactions")
         if not await self._ensure_owner_session(client):
             for peer_id, message_id, _sender_id in items:
@@ -1022,12 +1028,33 @@ class TelethonReadonlyPoc:
                 if entity is None:
                     entity = await client.get_entity(peer_id)
                     account_dialogs[peer_id] = entity
-                pool = OWNER_CUTE_REACTION_POOL if int(sender_id) == int(owner_id) else AUTO_REACTION_POOL
-                reaction_emoji = secrets.choice(pool)
-                await client(functions.messages.SendReactionRequest(
-                    peer=entity, msg_id=message_id,
-                    reaction=[types.ReactionEmoji(emoticon=reaction_emoji)],
-                ))
+                pool = tuple(preferences.get("owner_emojis", ())) if int(sender_id) == int(owner_id) else tuple(preferences.get("target_emojis", ()))
+                if not pool:
+                    pool = OWNER_CUTE_REACTION_POOL if int(sender_id) == int(owner_id) else AUTO_REACTION_POOL
+                candidates = list(pool)
+                secrets.SystemRandom().shuffle(candidates)
+                sent = False
+                invalid_emoji_error = None
+                for reaction_emoji in candidates:
+                    try:
+                        await client(functions.messages.SendReactionRequest(
+                            peer=entity, msg_id=message_id,
+                            reaction=[types.ReactionEmoji(emoticon=reaction_emoji)],
+                        ))
+                    except Exception as exc:
+                        if type(exc).__name__ not in {"ReactionInvalidError", "ReactionEmptyError", "ReactionNotAllowedError"}:
+                            raise
+                        invalid_emoji_error = type(exc).__name__
+                        logger.info("Reaction emoji rejected peer_id=%s emoji=%s error=%s",
+                                    peer_id, reaction_emoji, invalid_emoji_error)
+                        continue
+                    sent = True
+                    break
+                if not sent:
+                    await asyncio.to_thread(AgentSessionStore.finish_reaction, peer_id, message_id, "failed")
+                    logger.warning("All configured reaction emoji were rejected peer_id=%s message_id=%s error=%s",
+                                   peer_id, message_id, invalid_emoji_error or "empty_pool")
+                    continue
                 await asyncio.to_thread(AgentSessionStore.finish_reaction, peer_id, message_id, "sent")
             except Exception as exc:
                 wait_seconds = getattr(exc, "seconds", None)
@@ -2014,7 +2041,7 @@ class TelethonReadonlyPoc:
                     candidates = await asyncio.to_thread(AgentSessionStore.pending_archive_messages, owner_id, 3)
                     for peer_id, message_id in candidates:
                         try:
-                            result = await self.archive_selected_message(peer_id, message_id)
+                            result = await self.archive_selected_message(peer_id, message_id, include_media=False)
                             status_map = {
                                 "copied": "archived",
                                 "skipped": "archive_skipped",
