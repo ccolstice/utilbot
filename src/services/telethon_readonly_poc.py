@@ -26,6 +26,7 @@ from src.config import Settings
 from src.db.database import DATABASE_BACKEND
 from src.services.agent.session_store import AgentSessionDecryptionError, AgentSessionStore, decode_session_key
 from src.services.agent.archive_store import AgentArchiveStore
+from src.services.agent.archive_text import remove_code_lines
 from src.services.agent.archive_delete import delete_archive_copies
 from src.services.agent.agent_client import AgentClient
 from src.services.agent.budget import AGENT_TASK_LOCK, AgentBudgetExceeded
@@ -749,7 +750,14 @@ class TelethonReadonlyPoc:
             raw_peer = str(abs(int(peer_id)))
             if raw_peer.startswith("100"):
                 link = f"https://t.me/c/{raw_peer[3:]}/{int(message_id)}"
-            body = (message.message or "[сообщение без текста]").strip()
+            raw_body = (message.message or "").strip()
+            body, removed_code = remove_code_lines(raw_body)
+            if removed_code and body:
+                body += "\n\n[Строки кода из исходного сообщения пропущены]"
+            elif removed_code:
+                body = "[Строки кода из исходного сообщения пропущены]"
+            elif not body:
+                body = "[сообщение без текста]"
             header = f"{marker}\n📍 {source_title} · {date}\n👤 {author}"
             if link:
                 header += f"\n🔗 {link}"
@@ -1256,6 +1264,9 @@ class TelethonReadonlyPoc:
         content = (content or "").strip()
         if not content or len(content) > 3500:
             raise ValueError("Запись памяти должна содержать 1–3500 символов.")
+        content, _ = remove_code_lines(content)
+        if not content:
+            raise ValueError("В архиве сохраняются текстовые заметки; строки кода не записываются.")
         owner_id = self._settings.secretary_owner_user_id
         clean_sources = []
         selected_ids = await asyncio.to_thread(AgentSessionStore.selected_chat_ids, owner_id) if source_refs else set()
@@ -1281,7 +1292,7 @@ class TelethonReadonlyPoc:
             revision = await asyncio.to_thread(AgentMemoryStore.latest_revision, scope_type, scope_key) + 1
             if existing:
                 raw = str(existing[0].message or "")
-                found = re.search(r"revision=(\d+)", raw)
+                found = re.search(r"(?:revision=|Версия:\s*)(\d+)", raw)
                 stored_revision = int(found.group(1)) if found else revision
                 await asyncio.to_thread(
                     AgentMemoryStore.save_ref, scope_type, scope_key, int(config["archive_chat_id"]),
@@ -1289,12 +1300,35 @@ class TelethonReadonlyPoc:
                 )
                 return {"status": "already_saved", "revision": stored_revision,
                         "archive_message_id": int(existing[0].id)}
-            clean_tags = [str(tag).strip()[:40] for tag in (tags or []) if str(tag).strip()][:12]
-            header = (f"{marker}\nТип: {scope_type}\nКлюч: {scope_key}\nrevision={revision}\n"
-                      f"Теги: {', '.join(clean_tags) if clean_tags else '—'}\n"
-                      f"Источники: {', '.join(clean_sources) if clean_sources else 'не указаны'}\n"
-                      f"Обновлено: {datetime.now(timezone.utc).isoformat()}\n\n")
-            saved = await client.send_message(archive, (header + content)[:4000], link_preview=False)
+            clean_tags = []
+            for tag in (tags or []):
+                clean_tag, _ = remove_code_lines(str(tag).strip())
+                if clean_tag:
+                    clean_tags.append(clean_tag[:40])
+                if len(clean_tags) >= 12:
+                    break
+            scope_labels = {"group": "Групповая заметка", "user": "Заметка о человеке",
+                            "topic": "Заметка по теме", "general": "Общая заметка"}
+            detail = ""
+            if scope_type == "topic":
+                topic_name, _ = remove_code_lines(scope_key.split(":", 1)[-1].strip())
+                detail = f"\nТема: {topic_name}" if topic_name and topic_name != scope_key else ""
+            elif scope_type in {"user", "general"} and not scope_key.lstrip("+-").isdigit():
+                detail = f"\nО ком/чём: {scope_key}"
+            source_count = len(clean_sources)
+            source_description = (
+                "1 исходное сообщение" if source_count == 1 else
+                f"{source_count} исходных сообщения" if 2 <= source_count <= 4 else
+                f"{source_count} исходных сообщений"
+            )
+            updated_at = datetime.now(timezone(timedelta(hours=3))).strftime("%d.%m.%Y %H:%M")
+            header = (f"{marker}\n📚 {scope_labels[scope_type]}{detail}\n"
+                      f"Версия: {revision}\nТеги: {', '.join(clean_tags) if clean_tags else '—'}\n"
+                      f"Основано на {source_description}\nОбновлено: {updated_at}\n\n")
+            saved = await client.send_message(
+                archive, (header + content)[:4000], link_preview=False,
+                formatting_entities=[types.MessageEntitySpoiler(offset=0, length=len(marker))],
+            )
             await asyncio.to_thread(
                 AgentMemoryStore.save_ref, scope_type, scope_key, int(config["archive_chat_id"]),
                 int(saved.id), revision, clean_tags,
