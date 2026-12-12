@@ -4183,7 +4183,11 @@ async def _secretary_agent_group_action_modes() -> dict[int, dict[str, bool]]:
 
 async def _secretary_agent_toggle_group_action(chat_id: int, action: str) -> bool:
     if action == "analysis" and not settings.agent_enabled:
-        raise RuntimeError("Агент отключён общим флагом AGENT_ENABLED в Render.")
+        modes = await asyncio.to_thread(
+            AgentSessionStore.group_action_modes, settings.secretary_owner_user_id,
+        )
+        if not modes.get(int(chat_id), {}).get("auto_analysis"):
+            raise RuntimeError("Агент отключён общим флагом AGENT_ENABLED в Render.")
     if action == "memory":
         modes = await asyncio.to_thread(
             AgentSessionStore.group_action_modes, settings.secretary_owner_user_id,
@@ -4344,7 +4348,10 @@ async def main():
     except Exception:
         logging.exception("Could not configure Telegram command menu")
 
-    health_server = HealthServer(host=settings.host, port=settings.port, bot=bot, settings=settings)
+    health_server = HealthServer(
+        host=settings.host, port=settings.port, bot=bot, settings=settings,
+        secretary_service=secretary_service, agent_service=telethon_readonly_poc,
+    )
     await health_server.start()
 
     reminder_task = asyncio.create_task(reminder_worker(bot))

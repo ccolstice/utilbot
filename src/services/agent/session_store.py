@@ -128,6 +128,34 @@ class AgentSessionStore:
     def __init__(self, encryption_key: str):
         self._encryption_key = encryption_key
 
+    @staticmethod
+    def selected_group_settings(owner_user_id: int) -> list[dict[str, object]]:
+        """Return the owner's selected groups and their controls in one local DB read."""
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                """SELECT s.chat_id, s.title, COALESCE(g.enabled, 1) AS enabled,
+                          COALESCE(g.monitor_enabled, 0) AS monitor_enabled,
+                          COALESCE(g.archive_mode, 'none') AS archive_mode,
+                          COALESCE(g.auto_analysis, 0) AS auto_analysis,
+                          COALESCE(g.auto_memory, 0) AS auto_memory
+                   FROM agent_selected_chats s
+                   LEFT JOIN agent_groups g
+                     ON g.owner_user_id=s.owner_user_id AND g.peer_id=s.chat_id
+                   WHERE s.owner_user_id=?
+                   ORDER BY LOWER(s.title), s.chat_id LIMIT 300""",
+                (int(owner_user_id),),
+            ).fetchall()
+            return [
+                {"chat_id": int(row["chat_id"]), "title": str(row["title"] or "Группа"),
+                 "enabled": bool(row["enabled"]), "monitor_enabled": bool(row["monitor_enabled"]),
+                 "archive_mode": str(row["archive_mode"] or "none"),
+                 "auto_analysis": bool(row["auto_analysis"]), "auto_memory": bool(row["auto_memory"])}
+                for row in rows
+            ]
+        finally:
+            conn.close()
+
     def load_session(self, owner_user_id: int) -> str | None:
         conn = get_connection()
         try:

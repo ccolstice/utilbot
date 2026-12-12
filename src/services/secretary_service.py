@@ -478,6 +478,33 @@ class SecretaryService:
             return [_row_to_dict(row) for row in rows]
         return await self._db(load)
 
+    async def miniapp_business_chats(self) -> list[dict[str, Any]]:
+        """Owner Mini App view: Business private chats with their current reply mode."""
+        def load(conn):
+            rows = conn.execute(
+                """SELECT c.business_connection_id, c.chat_id, c.title, c.username,
+                          c.first_name, c.last_name, m.mode
+                   FROM secretary_chats c
+                   LEFT JOIN secretary_ai_modes m
+                     ON m.business_connection_id=c.business_connection_id AND m.chat_id=c.chat_id
+                   WHERE c.chat_type='private' AND c.business_connection_id<>''
+                   ORDER BY c.last_seen_at DESC LIMIT 100"""
+            ).fetchall()
+            return [_row_to_dict(row) for row in rows]
+        return await self._db(load)
+
+    async def miniapp_set_business_mode(self, connection_id: str, chat_id: int,
+                                        mode: str | None) -> None:
+        if mode not in {None, "bydlo", "troll", "office", "reshala"}:
+            raise ValueError("Неизвестный режим секретаря.")
+        exists = await self._db(lambda conn: conn.execute(
+            "SELECT 1 FROM secretary_chats WHERE business_connection_id=? AND chat_id=? AND chat_type='private'",
+            (str(connection_id), int(chat_id)),
+        ).fetchone())
+        if not exists:
+            raise PermissionError("Этот чат не найден среди подключённых Business-диалогов.")
+        await self._set_ai_mode(str(connection_id), int(chat_id), mode)
+
     async def _get_chat(self, chat_id: int):
         return await self._db(lambda conn: _row_to_dict(conn.execute(
             "SELECT * FROM secretary_chats WHERE chat_id=? ORDER BY last_seen_at DESC LIMIT 1", (int(chat_id),)
@@ -600,18 +627,31 @@ class SecretaryService:
             ])
 
     async def _send_dm_menu(self, chat_id: int, message_id: int | None = None):
+        keyboard = [
+            [{"text": "🤖 Агент"}, {"text": "💬 Чаты"}],
+            [{"text": "⚡ Действия"}],
+            [{"text": "🗂 Архив"}, {"text": "🧾 Ошибки"}],
+            [{"text": "❔ HELP"}, {"text": "🏠 Меню"}],
+        ]
+        mini_app_url = self._mini_app_url()
+        if mini_app_url:
+            keyboard.insert(0, [{"text": "✨ Панель управления", "web_app": {"url": mini_app_url}}])
         await self._render_control_panel(chat_id,
             "Секретарь. Выбери раздел кнопками внизу чата.", [], message_id,
             reply_markup={
-                "keyboard": [
-                    [{"text": "🤖 Агент"}, {"text": "💬 Чаты"}],
-                    [{"text": "⚡ Действия"}],
-                    [{"text": "🗂 Архив"}, {"text": "🧾 Ошибки"}],
-                    [{"text": "❔ HELP"}, {"text": "🏠 Меню"}],
-                ],
+                "keyboard": keyboard,
                 "resize_keyboard": True,
                 "is_persistent": True,
             })
+
+    @staticmethod
+    def _mini_app_url() -> str:
+        value = os.getenv("SECRETARY_MINI_APP_URL", "").strip()
+        if not value:
+            render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+            if render_url.startswith("https://"):
+                value = f"{render_url}/secretary/"
+        return value if value.startswith("https://") else ""
 
     async def _quick_actions_menu(self, chat_id: int, message_id: int | None = None):
         selected = await self._get_session(self.owner_id)
@@ -3108,6 +3148,17 @@ class SecretaryService:
         info = await self._api("getWebhookInfo")
         if info and info.get("url"):
             raise RuntimeError("Secretary bot has a webhook configured; remove it in Telegram before enabling polling.")
+        mini_app_url = self._mini_app_url()
+        if mini_app_url:
+            try:
+                await self._api("setChatMenuButton", {
+                    "chat_id": int(self.owner_id),
+                    "menu_button": {"type": "web_app", "text": "Панель", "web_app": {"url": mini_app_url}},
+                })
+            except TelegramApiError as error:
+                logger.warning("Secretary Mini App menu button setup failed: %s", error)
+        else:
+            logger.info("Secretary Mini App menu button is not configured; set SECRETARY_MINI_APP_URL on Render")
         for method, data in [
             ("setMyCommands", {"commands": [
                 {"command": "start", "description": "Открыть секретаря"},
