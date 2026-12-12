@@ -37,18 +37,24 @@ class BackupService:
 
     @staticmethod
     def has_user_data() -> bool:
-        """Avoid replacing a useful Telegram backup with a freshly-reset empty Render DB."""
+        """Detect persisted app data without counting backup bookkeeping as user data."""
         if DATABASE_BACKEND == "sqlite" and not DATABASE_FILE.exists():
             return False
         conn = get_connection()
         try:
-            for table in ("vault_items", "reminders", "rss_feeds", "collections"):
-                try:
-                    if conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
-                        return True
-                except sqlite3.OperationalError:
-                    continue
-            return False
+            tables = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%' AND name <> 'bot_meta'"
+            ).fetchall()
+            table_names = [str(row["name"] if hasattr(row, "keys") else row[0]) for row in tables]
+            if not table_names:
+                return False
+            checks = []
+            for name in table_names:
+                quoted = '"' + name.replace('"', '""') + '"'
+                checks.append(f"EXISTS (SELECT 1 FROM {quoted} LIMIT 1)")
+            row = conn.execute("SELECT " + " OR ".join(checks)).fetchone()
+            return bool(row[0]) if row else False
         finally:
             conn.close()
 
