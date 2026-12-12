@@ -69,6 +69,7 @@ AI_MODE_COMMANDS = {
 }
 DURATION_RE = re.compile(r"^(\d+)(s|sec|сек|m|min|мин|h|час|d|д)?$", re.IGNORECASE)
 TYPE_CHARACTER_INTERVAL = 0.12
+TYPE_GRAPHEMES_PER_UPDATE = 3
 TELEGRAM_TEXT_LIMIT = 4096
 
 
@@ -225,7 +226,9 @@ class SecretaryService:
         self.agent_waiting_for_question = False
         self.agent_waiting_for_reaction_emoji: str | None = None
         self.agent_question_scope_peer: int | None = None
-        self.agent_backfill_waiting_peer: int | None = None
+        self.pending_quick_action: dict[str, Any] | None = None
+        self.pending_quick_confirmation: dict[str, Any] | None = None
+        self.agent_memory_input_state: dict[str, str] | None = None
         self.agent_emergency_stopped = False
         self.agent_task_worker: asyncio.Task | None = None
         self.agent_active_task_id: str | None = None
@@ -622,7 +625,9 @@ class SecretaryService:
 
     async def _send_dm_help(self, chat_id: int):
         await self._render_control_panel(chat_id,
-            "Команды в выбранном чате:\n"
+            "Быстрые действия в выбранном чате:\n"
+            "Нажми «⚡ Действия» внизу чата — выбери действие, срок и введи текст только там, где он нужен. Перед отправкой бот покажет предпросмотр.\n\n"
+            "Команды вручную (если удобнее):\n"
             "`.mute` — удалить сообщения собеседника минуту; `.unmute` — снять режим\n"
             "`.typing 30min` — показывать «печатает» заданное время\n"
             "`.type текст` — показать текст поэтапно\n"
@@ -646,12 +651,81 @@ class SecretaryService:
             reply_markup={
                 "keyboard": [
                     [{"text": "🤖 Агент"}, {"text": "💬 Чаты"}],
+                    [{"text": "⚡ Действия"}],
                     [{"text": "🗂 Архив"}, {"text": "🧾 Ошибки"}],
                     [{"text": "❔ HELP"}, {"text": "🏠 Меню"}],
                 ],
                 "resize_keyboard": True,
                 "is_persistent": True,
             })
+
+    async def _quick_actions_menu(self, chat_id: int, message_id: int | None = None):
+        selected = await self._get_session(self.owner_id)
+        if not selected:
+            await self._render_control_panel(chat_id,
+                "Сначала выбери чат, где секретарь уже включён. После выбора вернись сюда и нажми «⚡ Действия».", [
+                    [{"text": "💬 Выбрать чат", "callback_data": "hist:chats"}],
+                    [{"text": "🏠 Меню", "callback_data": "hist:menu"}],
+                ], message_id)
+            return
+        label = self._chat_label(selected)
+        await self._render_control_panel(chat_id,
+            f"⚡ Быстрые действия\n\nЧат: {label}\n\nВыбери действие. Для отправки текста будет отдельный понятный шаг и предпросмотр.", [
+                [{"text": "🔇 Mute · 1 минута", "callback_data": "hist:quick:mute"},
+                 {"text": "🔊 Снять mute", "callback_data": "hist:quick:unmute"}],
+                [{"text": "⌨️ Печатает · 30 сек", "callback_data": "hist:quick:typing:30s"},
+                 {"text": "⌨️ Печатает · 2 мин", "callback_data": "hist:quick:typing:2m"}],
+                [{"text": "⌨️ Печать · 5 мин", "callback_data": "hist:quick:typing:5m"},
+                 {"text": "⏹ Остановить печать", "callback_data": "hist:quick:typing:off"}],
+                [{"text": "⌨️ Напечатать текст", "callback_data": "hist:quick:text:type"}],
+                [{"text": "🕒 Отправить и удалить", "callback_data": "hist:quick:del_menu"}],
+                [{"text": "🔁 Повторить текст", "callback_data": "hist:quick:spam_menu"}],
+                [{"text": "🙃 Перевернуть текст", "callback_data": "hist:quick:text:flip"},
+                 {"text": "ᴛɪɴʏ Преобразовать", "callback_data": "hist:quick:text:tiny"}],
+                [{"text": "🎭 Сценка «хакер»", "callback_data": "hist:quick:confirm:hack"}],
+                [{"text": "💬 Сменить чат", "callback_data": "hist:chats"},
+                 {"text": "🏠 Меню", "callback_data": "hist:menu"}],
+            ], message_id)
+
+    async def _quick_action_text_prompt(self, chat_id: int, action: str, argument: str = "",
+                                        message_id: int | None = None):
+        prompts = {
+            "type": "Введи текст, который секретарь постепенно напечатает в выбранном чате.",
+            "flip": "Введи фразу, которую нужно перевернуть и отправить в выбранный чат.",
+            "tiny": "Введи фразу, которую нужно преобразовать в маленький шрифт и отправить.",
+            "del": "Введи текст. Секретарь отправит его в выбранный чат и удалит через выбранное время.",
+            "spam": "Введи текст. Секретарь отправит его в выбранный чат выбранное число раз.",
+        }
+        self.pending_quick_action = {"action": action, "argument": argument}
+        self.pending_quick_confirmation = None
+        await self._render_control_panel(chat_id,
+            f"{prompts[action]}\n\nПросто отправь следующим сообщением только нужный текст (до 3800 символов). Ничего не уйдёт собеседнику, пока ты не нажмёшь «Отправить». Для выхода нажми «Отмена ввода».", [
+                [{"text": "Отмена ввода", "callback_data": "hist:quick_cancel"}],
+                [{"text": "🏠 Меню", "callback_data": "hist:menu"}],
+            ], message_id)
+
+    async def _quick_action_preview(self, chat_id: int, command_text: str, preview: str,
+                                    description: str, message_id: int | None = None,
+                                    action: str | None = None, argument: str = ""):
+        self.pending_quick_action = None
+        self.pending_quick_confirmation = {
+            "command_text": command_text, "action": action, "argument": argument,
+        }
+        await self._render_control_panel(chat_id,
+            f"Проверь перед отправкой\n\n{description}\n\nТекст:\n{preview[:1800]}", [
+                [{"text": "✅ Отправить", "callback_data": "hist:quick_confirm"}],
+                [{"text": "✏️ Изменить текст", "callback_data": "hist:quick_edit"},
+                 {"text": "Отмена", "callback_data": "hist:quick_cancel"}],
+            ], message_id)
+
+    async def _run_quick_action(self, chat_id: int, command_text: str):
+        selected = await self._get_session(self.owner_id)
+        if not selected:
+            self.pending_quick_confirmation = None
+            await self._quick_actions_menu(chat_id)
+            return
+        await self._execute(command_text, str(selected.get("business_connection_id") or ""),
+                            int(selected["chat_id"]), source=None, operator_chat_id=chat_id)
 
     def _agent_preflight_message(self) -> str | None:
         if self.agent_emergency_stopped:
@@ -991,7 +1065,9 @@ class SecretaryService:
                 consecutive_errors = 0
                 if not task:
                     try:
-                        await asyncio.wait_for(self.agent_task_wakeup.wait(), timeout=30)
+                        # Every in-process enqueue sets this event. A longer
+                        # idle poll avoids 2,880 empty Turso claims per day.
+                        await asyncio.wait_for(self.agent_task_wakeup.wait(), timeout=300)
                     except asyncio.TimeoutError:
                         pass
                     continue
@@ -1550,6 +1626,8 @@ class SecretaryService:
                 try:
                     stopped = not self.agent_emergency_stopped
                     self.agent_emergency_stopped = await asyncio.to_thread(AgentSessionStore.set_emergency_stop, stopped)
+                    if self.agent_reaction_preferences_changed_handler:
+                        self.agent_reaction_preferences_changed_handler()
                     await self._agent_menu(chat_id, message_id)
                 except Exception as exc:
                     logger.warning("Secretary Agent emergency stop update failed (%s)", type(exc).__name__)
@@ -1558,6 +1636,7 @@ class SecretaryService:
                 return
             if action == "menu":
                 self.agent_waiting_for_question = False
+                self.agent_memory_input_state = None
                 self.agent_waiting_for_reaction_emoji = None
                 self.agent_question_scope_peer = None
                 await self._agent_menu(chat_id, message_id)
@@ -1569,9 +1648,10 @@ class SecretaryService:
                 self.agent_waiting_for_reaction_emoji = feature
                 await self._render_control_panel(
                     chat_id,
-                    "Пришли только эмодзи: каждый с новой строки или все подряд, без запятых. "
-                    "Напиши «сброс», чтобы вернуть исходный список.",
-                    [[{"text": "Отмена", "callback_data": "agent:reactions"}]], message_id,
+                    "Введи эмодзи, которые бот будет выбирать случайно. Можно отправить их подряд или по одному в строке; запятые не нужны.\n\n"
+                    "Пример: 💖 ✨ 🌸 🥰\n\nНажми кнопку ниже, чтобы вернуть стандартный набор.",
+                    [[{"text": "♻️ Вернуть стандартный набор", "callback_data": f"agent:reaction_emojis_reset:{feature}"}],
+                     [{"text": "Отмена", "callback_data": "agent:reactions"}]], message_id,
                 )
             elif action == "reaction_targets":
                 try:
@@ -1641,7 +1721,35 @@ class SecretaryService:
                                if self.agent_question_scope_peer is not None and int(item[0]) == self.agent_question_scope_peer), None)
                 target = f"«{chosen}»" if chosen else "все подключённые группы"
                 await self._render_control_panel(chat_id,
-                    f"Выбрано: {target}. Напиши короткий вопрос. Например: «Что обсуждали за последний час?»",
+                    f"Выбрано: {target}. Нажми готовый вопрос или выбери свой и напиши его.", [
+                        [{"text": "🕐 Что обсуждали за последний час?", "callback_data": "agent:new_prompt:1h"}],
+                        [{"text": "🕛 Что важного за 12 часов?", "callback_data": "agent:new_prompt:12h"}],
+                        [{"text": "📅 Кратко за сутки", "callback_data": "agent:new_prompt:24h"}],
+                        [{"text": "🗓 Кратко за 3 дня", "callback_data": "agent:new_prompt:3d"}],
+                        [{"text": "✍️ Свой вопрос", "callback_data": "agent:new_custom_question"}],
+                        [{"text": "Отмена", "callback_data": "agent:cancel"}],
+                    ], message_id)
+            elif action == "new_prompt" and len(parts) == 3:
+                questions = {
+                    "1h": "Что обсуждали за последний час? Коротко перечисли главное.",
+                    "12h": "Что важного обсуждали за последние 12 часов? Выдели решения и открытые вопросы.",
+                    "24h": "Сделай краткую сводку интересных обсуждений за последние сутки.",
+                    "3d": "Сделай краткую сводку важных обсуждений за последние 3 дня.",
+                }
+                question = questions.get(parts[2])
+                if not question:
+                    await self._agent_question_group_picker(chat_id, message_id, 0)
+                else:
+                    scope_peer_id = self.agent_question_scope_peer
+                    self.agent_question_scope_peer = None
+                    self.agent_waiting_for_question = False
+                    await self._run_agent_question(
+                        chat_id, question, message_id or int(time.time() * 1000), scope_peer_id,
+                    )
+            elif action == "new_custom_question":
+                self.agent_waiting_for_question = True
+                await self._render_control_panel(chat_id,
+                    "Введи одним сообщением, что именно нужно узнать о переписке. Например: «Какие решения приняли?» или «Что обсуждали за последний час?».",
                     [[{"text": "Отмена", "callback_data": "agent:cancel"}]], message_id)
             elif action == "digest_toggle":
                 if self._agent_preflight_message():
@@ -1696,10 +1804,13 @@ class SecretaryService:
                     "Задача возвращена в очередь." if retried else "Эту задачу уже нельзя повторить.",
                     [[{"text": "📋 Задачи", "callback_data": "agent:tasks"},
                       {"text": "🤖 Агент", "callback_data": "agent:menu"}]], message_id)
-            elif action in {"groups", "groups_page", "group", "group_settings", "monitor", "auto_analysis", "auto_memory_info", "auto_memory_set", "archive_mode", "backfill", "backfill_custom", "backfill_days", "backfill_run", "archive", "archive_page", "archive_set", "archive_clear", "memory", "memory_about", "memory_add", "memory_interests", "memory_actions"} and self._agent_preflight_message():
+            elif action in {"groups", "groups_page", "group", "group_settings", "monitor", "auto_analysis", "auto_memory_info", "auto_memory_set", "archive_mode", "backfill", "backfill_custom", "backfill_custom_page", "backfill_days", "backfill_run", "archive", "archive_page", "archive_set", "archive_clear", "memory", "memory_about", "memory_add", "memory_interests", "memory_actions", "memory_scope", "memory_interests_clear", "reaction_emojis_reset", "new_prompt", "new_custom_question"} and self._agent_preflight_message():
                 await self._agent_menu(chat_id, message_id)
+            elif action == "reaction_emojis_reset" and len(parts) == 3 and parts[2] in {"target", "owner"}:
+                self.agent_waiting_for_reaction_emoji = None
+                await asyncio.to_thread(AgentSessionStore.set_reaction_emoji_pool, parts[2], None)
+                await self._agent_reactions(chat_id, message_id)
             elif action == "groups" and self.agent_groups_handler:
-                self.agent_backfill_waiting_peer = None
                 try:
                     await self._agent_groups_page(chat_id, message_id, 0)
                 except Exception as exc:
@@ -1787,11 +1898,28 @@ class SecretaryService:
                 await self._render_control_panel(chat_id,
                     "Выбери период. Загрузка только сохраняет найденные сообщения в Telegram-архив; AI-анализ истории не запускается.",
                     rows, message_id)
-            elif action == "backfill_custom" and len(parts) in {3, 4}:
-                self.agent_backfill_waiting_peer = int(parts[2])
+            elif ((action == "backfill_custom" and len(parts) in {3, 4})
+                  or (action == "backfill_custom_page" and len(parts) in {4, 5})):
+                peer_id = int(parts[2])
+                group_page = (int(parts[3]) if action == "backfill_custom" and len(parts) == 4
+                              else int(parts[4]) if action == "backfill_custom_page" and len(parts) == 5
+                              else 0)
+                page = max(0, min(2, int(parts[3]) if action == "backfill_custom_page" else 0))
+                days = list(range(page * 10 + 1, page * 10 + 11))
+                rows = [[{"text": f"{day} дн.",
+                          "callback_data": f"agent:backfill_days:{peer_id}:{day}:{group_page}"}
+                         for day in days[index:index + 2]] for index in range(0, len(days), 2)]
+                navigation = []
+                if page:
+                    navigation.append({"text": "⬅️", "callback_data": f"agent:backfill_custom_page:{peer_id}:{page - 1}:{group_page}"})
+                if page < 2:
+                    navigation.append({"text": "➡️", "callback_data": f"agent:backfill_custom_page:{peer_id}:{page + 1}:{group_page}"})
+                if navigation:
+                    rows.append(navigation)
+                rows.append([{"text": "⬅️ Настройки группы", "callback_data": f"agent:group_settings:{peer_id}:{group_page}"}])
                 await self._render_control_panel(chat_id,
-                    "Отправь число дней от 1 до 30. После этого выберешь лимит сообщений.",
-                    [[{"text": "Отмена", "callback_data": f"agent:group_settings:{parts[2]}:{parts[3] if len(parts) == 4 else 0}"}]], message_id)
+                    "Выбери число дней кнопкой. Потом выберешь предел сообщений; ручной ввод не нужен.",
+                    rows, message_id)
             elif action == "backfill_days" and len(parts) in {4, 5}:
                 peer_id, days = int(parts[2]), int(parts[3])
                 page = int(parts[4]) if len(parts) == 5 else 0
@@ -1882,18 +2010,44 @@ class SecretaryService:
                     [[{"text": "➕ Добавить заметку", "callback_data": "agent:memory_add"}],
                      [{"text": "⬅️ Память агента", "callback_data": "agent:memory"}]], message_id)
             elif action == "memory_add":
+                self.agent_memory_input_state = None
                 await self._render_control_panel(chat_id,
-                    "Чтобы добавить заметку, отправь команду в таком виде:\n\n"
-                    "/agentremember general default | текст заметки\n\n"
-                    "Например:\n/agentremember general default | Проект развёрнут в одном сервисе UtilBot.\n\n"
-                    "Нужна подключённая приватная группа для архива. Если передумал — нажми «Назад».",
-                    [[{"text": "⬅️ Назад", "callback_data": "agent:memory"}]], message_id)
+                    "Выбери тип заметки. Дальше я попрошу ввести только её текст.", [
+                        [{"text": "📝 Общая заметка", "callback_data": "agent:memory_scope:general"}],
+                        [{"text": "🏷️ Заметка по теме", "callback_data": "agent:memory_scope:topic"}],
+                        [{"text": "⬅️ Назад", "callback_data": "agent:memory"}],
+                    ], message_id)
             elif action == "memory_interests":
+                self.agent_memory_input_state = {"kind": "interests"}
                 await self._render_control_panel(chat_id,
-                    "Чтобы настроить темы, отправь:\n\n/agentinterests список тем через запятую\n\n"
-                    "Например:\n/agentinterests SIWC, Telegram, UtilBot\n\n"
-                    "Это помогает агенту понять, какие темы тебе важны. Само по себе не включает архивирование. Если передумал — нажми «Назад».",
-                    [[{"text": "⬅️ Назад", "callback_data": "agent:memory"}]], message_id)
+                    "Введи темы, которые агенту важно замечать. Напиши их через запятую или каждую с новой строки.\n\n"
+                    "Пример: Telegram, проекты, важные решения. Это не включает архивирование.", [
+                        [{"text": "🧹 Очистить темы", "callback_data": "agent:memory_interests_clear"}],
+                        [{"text": "Отмена", "callback_data": "agent:memory_cancel"}],
+                    ], message_id)
+            elif action == "memory_scope" and len(parts) == 3 and parts[2] in {"general", "topic"}:
+                if parts[2] == "general":
+                    self.agent_memory_input_state = {"kind": "note", "scope": "general", "key": "default"}
+                    prompt = "Введи короткий факт или решение, которое агент должен помнить. Например: «Проект развёрнут в одном сервисе UtilBot»."
+                else:
+                    self.agent_memory_input_state = {"kind": "topic_key"}
+                    prompt = "Введи название темы для заметки одним коротким сообщением. Например: Telegram. Следующим шагом попрошу саму заметку."
+                await self._render_control_panel(chat_id,
+                    f"{prompt}\n\nНичего не сохранится, пока ты не отправишь текст.", [
+                        [{"text": "Отмена", "callback_data": "agent:memory_cancel"}],
+                    ], message_id)
+            elif action == "memory_interests_clear":
+                await asyncio.to_thread(AgentSessionStore.set_owner_interests, "")
+                self.agent_memory_input_state = None
+                await self._render_control_panel(chat_id, "Список тем интереса очищен.", [
+                    [{"text": "🧠 Память агента", "callback_data": "agent:memory"}],
+                    [{"text": "🤖 Агент", "callback_data": "agent:menu"}],
+                ], message_id)
+            elif action == "memory_cancel":
+                self.agent_memory_input_state = None
+                await self._render_control_panel(chat_id, "Ввод отменён. Ничего не сохранено.", [
+                    [{"text": "🧠 Память агента", "callback_data": "agent:memory"}],
+                ], message_id)
             elif action == "memory_actions":
                 await self._render_control_panel(chat_id,
                     "Агент не отправляет сообщения автоматически — эта функция удалена.\n\n"
@@ -1945,6 +2099,8 @@ class SecretaryService:
                 try:
                     result = await self.agent_clear_all_data_handler() if self.agent_clear_all_data_handler else {}
                     self.agent_emergency_stopped = True
+                    if self.agent_reaction_preferences_changed_handler:
+                        self.agent_reaction_preferences_changed_handler()
                     revoked = bool(result.get("session_revoked"))
                     had_authorized_sessions = bool(result.get("session_was_authorized"))
                     status = (
@@ -1972,6 +2128,8 @@ class SecretaryService:
                 try:
                     result = await self.agent_revoke_session_handler() if self.agent_revoke_session_handler else {}
                     self.agent_emergency_stopped = True
+                    if self.agent_reaction_preferences_changed_handler:
+                        self.agent_reaction_preferences_changed_handler()
                     if result.get("session_revoked") and result.get("session_was_authorized"):
                         status = "Telegram подтвердил отзыв подключённых активных сессий."
                     elif result.get("session_revoked"):
@@ -2036,7 +2194,69 @@ class SecretaryService:
             chat_id = int((message.get("chat") or {}).get("id") or self.owner_id)
             message_id = int(message.get("message_id") or 0)
             if parts[1] == "menu":
+                self.pending_quick_action = None
+                self.pending_quick_confirmation = None
                 await self._send_dm_menu(chat_id, message_id or None)
+            elif parts[1] == "actions":
+                await self._quick_actions_menu(chat_id, message_id or None)
+            elif parts[1] == "quick_cancel":
+                self.pending_quick_action = None
+                self.pending_quick_confirmation = None
+                await self._quick_actions_menu(chat_id, message_id or None)
+            elif parts[1] == "quick_edit":
+                pending = self.pending_quick_confirmation or {}
+                action = pending.get("action")
+                if action in {"type", "flip", "tiny", "del", "spam"}:
+                    await self._quick_action_text_prompt(
+                        chat_id, str(action), str(pending.get("argument") or ""), message_id or None,
+                    )
+                else:
+                    self.pending_quick_confirmation = None
+                    await self._quick_actions_menu(chat_id, message_id or None)
+            elif parts[1] == "quick_confirm":
+                pending = self.pending_quick_confirmation
+                if not pending:
+                    await self._quick_actions_menu(chat_id, message_id or None)
+                else:
+                    self.pending_quick_confirmation = None
+                    await self._run_quick_action(chat_id, str(pending["command_text"]))
+            elif parts[1] == "quick" and len(parts) >= 3:
+                action = parts[2]
+                if action == "typing" and len(parts) == 4 and parts[3] in {"30s", "2m", "5m", "off"}:
+                    await self._run_quick_action(chat_id, f".typing {parts[3]}")
+                elif action in {"mute", "unmute"}:
+                    await self._run_quick_action(chat_id, f".{action}")
+                elif action == "text" and len(parts) == 4 and parts[3] in {"type", "flip", "tiny"}:
+                    await self._quick_action_text_prompt(chat_id, parts[3], message_id=message_id or None)
+                elif action == "del_menu":
+                    await self._render_control_panel(chat_id,
+                        "Выбери, через сколько секунд сообщение удалить. Потом введёшь текст и увидишь предпросмотр.", [
+                            [{"text": "30 секунд", "callback_data": "hist:quick:del:30"},
+                             {"text": "2 минуты", "callback_data": "hist:quick:del:120"}],
+                            [{"text": "5 минут", "callback_data": "hist:quick:del:300"}],
+                            [{"text": "⬅️ Действия", "callback_data": "hist:actions"}],
+                        ], message_id or None)
+                elif action == "spam_menu":
+                    await self._render_control_panel(chat_id,
+                        "Выбери число отправок. Перед отправкой покажу текст и попрошу подтвердить.", [
+                            [{"text": "2 раза", "callback_data": "hist:quick:spam:2"},
+                             {"text": "3 раза", "callback_data": "hist:quick:spam:3"}],
+                            [{"text": "5 раз", "callback_data": "hist:quick:spam:5"}],
+                            [{"text": "⬅️ Действия", "callback_data": "hist:actions"}],
+                        ], message_id or None)
+                elif action in {"del", "spam"} and len(parts) == 4:
+                    options = {"del": {"30", "120", "300"}, "spam": {"2", "3", "5"}}
+                    if parts[3] in options[action]:
+                        await self._quick_action_text_prompt(chat_id, action, parts[3], message_id or None)
+                elif action == "confirm" and len(parts) == 4 and parts[3] == "hack":
+                    await self._quick_action_preview(
+                        chat_id, ".hack",
+                        "Подключаюсь к серверу… → Проверяю уровень доступа… → Загружаю мемы…",
+                        "Секретарь отправит короткую шуточную сценку в выбранный чат.",
+                        message_id or None, action="hack",
+                    )
+                else:
+                    await self._quick_actions_menu(chat_id, message_id or None)
             elif parts[1] == "chats":
                 await self._show_chats(chat_id)
             elif parts[1] == "help":
@@ -2100,7 +2320,8 @@ class SecretaryService:
             return
         await self._set_session(self.owner_id, target["business_connection_id"], target_id)
         await self._render_control_panel(int((message.get("chat") or {}).get("id") or self.owner_id),
-            f"Выбран чат: {self._chat_label(target)}. Пришли команду сюда или открой справку.", [
+            f"Выбран чат: {self._chat_label(target)}. Открой быстрые действия или справку.", [
+                [{"text": "⚡ Быстрые действия", "callback_data": "hist:actions"}],
                 [{"text": "❔ Команды", "callback_data": "hist:help"}],
                 [{"text": "💬 Выбрать другой чат", "callback_data": "hist:chats"}],
                 [{"text": "🏠 Меню", "callback_data": "hist:menu"}],
@@ -2130,7 +2351,7 @@ class SecretaryService:
         # button echo before rendering the next control panel so the chat does
         # not accumulate navigation labels between Secretary screens.
         if command in {
-            "🤖 агент", "💬 чаты", "🗂 архив", "🧾 ошибки", "❔ help", "🏠 меню",
+            "🤖 агент", "💬 чаты", "⚡ действия", "🗂 архив", "🧾 ошибки", "❔ help", "🏠 меню",
         }:
             with suppress(Exception):
                 await self._api("deleteMessage", {
@@ -2141,21 +2362,30 @@ class SecretaryService:
             with suppress(Exception):
                 await self._api("deleteMessage", {"chat_id": chat_id, "message_id": int(message["message_id"])})
         if command == "/start":
+            self.pending_quick_action = None
+            self.pending_quick_confirmation = None
+            self.agent_memory_input_state = None
             self.agent_waiting_for_question = False
             self.agent_waiting_for_reaction_emoji = None
-            self.agent_backfill_waiting_peer = None
             await self._send_dm_menu(chat_id)
             return
         if command in {"/agent", "🤖 агент"}:
+            self.pending_quick_action = None
+            self.pending_quick_confirmation = None
+            self.agent_memory_input_state = None
             self.agent_waiting_for_question = False
             self.agent_waiting_for_reaction_emoji = None
-            self.agent_backfill_waiting_peer = None
             await self._agent_menu(chat_id)
             return
         # Persistent reply-keyboard actions must be handled before the
         # free-form agent question state, or they would become task prompts.
         if command in {"💬 чаты", "💬 выбрать чат", "/chats"}:
             await self._show_chats(chat_id)
+            return
+        if command in {"⚡ действия", "/actions"}:
+            self.pending_quick_action = None
+            self.pending_quick_confirmation = None
+            await self._quick_actions_menu(chat_id)
             return
         if command in {"🗂 архив", "/archive"}:
             await self._render_control_panel(chat_id, "Архив сообщений. Выбери тип:", [
@@ -2171,14 +2401,109 @@ class SecretaryService:
             await self._send_dm_help(chat_id)
             return
         if command == "🏠 меню":
+            self.pending_quick_action = None
+            self.pending_quick_confirmation = None
+            self.agent_memory_input_state = None
             self.agent_waiting_for_question = False
             self.agent_waiting_for_reaction_emoji = None
-            self.agent_backfill_waiting_peer = None
             await self._send_dm_menu(chat_id)
             return
+        if self.pending_quick_action is not None:
+            if command == "/cancel":
+                self.pending_quick_action = None
+                await self._quick_actions_menu(chat_id)
+                return
+            pending = self.pending_quick_action
+            if len(text) > 3800:
+                await self._api("sendMessage", {
+                    "chat_id": chat_id,
+                    "text": "Слишком длинно: максимум 3800 символов. Пришли короткий текст или нажми «Отмена ввода».",
+                    "reply_markup": {"inline_keyboard": [[{
+                        "text": "Отмена ввода", "callback_data": "hist:quick_cancel",
+                    }]]},
+                })
+                return
+            action = str(pending["action"])
+            argument = str(pending.get("argument") or "")
+            command_text = (f".{action} {argument} {text}".strip()
+                            if action in {"del", "spam"} else f".{action} {text}")
+            description = {
+                "type": "Секретарь постепенно напечатает этот текст в выбранном чате.",
+                "flip": "Секретарь перевернёт этот текст и отправит результат.",
+                "tiny": "Секретарь преобразует этот текст и отправит результат.",
+                "del": f"Сообщение будет отправлено и удалено через {argument} сек.",
+                "spam": f"Сообщение будет отправлено {argument} раза.",
+            }[action]
+            if action == "flip":
+                preview = text.translate(FLIP_MAP)[::-1]
+            elif action == "tiny":
+                preview = text.translate(TINY_CYRILLIC_MAP).translate(TINY_MAP)
+            else:
+                preview = text
+            await self._quick_action_preview(
+                chat_id, command_text, preview, description,
+                action=action, argument=argument,
+            )
+            return
+        if self.agent_memory_input_state is not None:
+            if command == "/cancel":
+                self.agent_memory_input_state = None
+                await self._render_control_panel(chat_id, "Ввод отменён. Ничего не сохранено.", [
+                    [{"text": "🧠 Память агента", "callback_data": "agent:memory"}],
+                ])
+                return
+            state = self.agent_memory_input_state
+            if len(text) > 2000:
+                await self._api("sendMessage", {
+                    "chat_id": chat_id,
+                    "text": "Слишком длинно: максимум 2000 символов. Сократи текст или нажми «Отмена».",
+                    "reply_markup": {"inline_keyboard": [[{"text": "Отмена", "callback_data": "agent:memory_cancel"}]]},
+                })
+                return
+            if state["kind"] == "topic_key":
+                self.agent_memory_input_state = {"kind": "note", "scope": "topic", "key": text[:100].strip()}
+                await self._render_control_panel(chat_id,
+                    f"Тема: {text[:100].strip()}\n\nТеперь введи одним сообщением сам факт или решение для памяти.", [
+                        [{"text": "Отмена", "callback_data": "agent:memory_cancel"}],
+                    ])
+                return
+            if state["kind"] == "interests":
+                try:
+                    interests = await asyncio.to_thread(AgentSessionStore.set_owner_interests, text)
+                    self.agent_memory_input_state = None
+                    await self._render_control_panel(chat_id,
+                        f"Темы интереса сохранены: {interests or 'список очищен'}.", [
+                            [{"text": "🧠 Память агента", "callback_data": "agent:memory"}],
+                            [{"text": "🤖 Агент", "callback_data": "agent:menu"}],
+                        ])
+                except Exception as exc:
+                    logger.warning("Secretary Agent interests update failed (%s)", type(exc).__name__)
+                    await self._api("sendMessage", {"chat_id": chat_id,
+                        "text": "Не удалось сохранить темы. Попробуй ещё раз или нажми «Отмена».",
+                        "reply_markup": {"inline_keyboard": [[{"text": "Отмена", "callback_data": "agent:memory_cancel"}]]}})
+                return
+            if state["kind"] == "note":
+                if not self.agent_memory_write_handler:
+                    self.agent_memory_input_state = None
+                    await self._api("sendMessage", {"chat_id": chat_id,
+                        "text": "Запись долговременной памяти пока не подключена."})
+                    return
+                try:
+                    result = await self.agent_memory_write_handler(state["scope"], state["key"], text)
+                    self.agent_memory_input_state = None
+                    await self._render_control_panel(chat_id,
+                        f"Заметка сохранена в память (редакция {result['revision']}).", [
+                            [{"text": "🧠 Память агента", "callback_data": "agent:memory"}],
+                            [{"text": "🤖 Агент", "callback_data": "agent:menu"}],
+                        ])
+                except Exception as exc:
+                    logger.warning("Secretary Agent memory write failed (%s)", type(exc).__name__)
+                    await self._api("sendMessage", {"chat_id": chat_id,
+                        "text": "Не удалось сохранить заметку. Попробуй ещё раз или нажми «Отмена».",
+                        "reply_markup": {"inline_keyboard": [[{"text": "Отмена", "callback_data": "agent:memory_cancel"}]]}})
+                return
         if command == "/agentremember":
             self.agent_waiting_for_question = False
-            self.agent_backfill_waiting_peer = None
             await self._save_agent_memory_command(chat_id, text)
             return
         if command == "/cancel" and self.agent_waiting_for_reaction_emoji is not None:
@@ -2197,7 +2522,6 @@ class SecretaryService:
             await self._api("sendMessage", {"chat_id": chat_id, "text": message_text})
             return
         if command in {"/agentask"}:
-            self.agent_backfill_waiting_peer = None
             question = text.partition(" ")[2].strip()
             if question:
                 self.agent_waiting_for_question = False
@@ -2205,24 +2529,6 @@ class SecretaryService:
                 await self._run_agent_question(chat_id, question, int(message.get("message_id") or 0))
             else:
                 await self._agent_menu(chat_id)
-            return
-        if self.agent_backfill_waiting_peer is not None and not text.startswith("/"):
-            try:
-                days = int(text)
-            except ValueError:
-                days = 0
-            if not 1 <= days <= 30:
-                await self._api("sendMessage", {"chat_id": chat_id, "text": "Введи целое число от 1 до 30 или нажми «Отмена»."})
-            else:
-                peer_id = self.agent_backfill_waiting_peer
-                self.agent_backfill_waiting_peer = None
-                rows = [[{"text": f"До {limit} сообщений", "callback_data": f"agent:backfill_run:{peer_id}:{days}:{limit}"}]
-                        for limit in (100, 500, 1000, 3000)]
-                await self._api("sendMessage", {
-                    "chat_id": chat_id,
-                    "text": f"Период: {days} дн. Выбери максимальное число сообщений. AI-анализ истории не запускается.",
-                    "reply_markup": {"inline_keyboard": rows},
-                })
             return
         if self.agent_waiting_for_reaction_emoji is not None and not text.startswith("/"):
             feature = self.agent_waiting_for_reaction_emoji
@@ -2718,16 +3024,16 @@ class SecretaryService:
                     return
 
                 current_segment = "".join(units[segment_start:cursor])
-                next_character = units[cursor]
-                if _telegram_text_units(current_segment) + _telegram_text_units(next_character) > TELEGRAM_TEXT_LIMIT:
+                next_text = "".join(units[cursor:cursor + TYPE_GRAPHEMES_PER_UPDATE])
+                if _telegram_text_units(current_segment) + _telegram_text_units(next_text) > TELEGRAM_TEXT_LIMIT:
                     # Telegram limits each message to 4096 characters. Continue
-                    # longer input in another message, still one character at a time.
-                    message_id = await self._send_message(connection_id, chat_id, next_character)
+                    # longer input in another message while preserving the type effect.
+                    message_id = await self._send_message(connection_id, chat_id, next_text)
                     segment_start = cursor
                 else:
                     try:
                         await self._edit_message(
-                            connection_id, chat_id, message_id, "".join(units[segment_start:cursor + 1])
+                            connection_id, chat_id, message_id, current_segment + next_text
                         )
                     except TelegramApiError as error:
                         # If Telegram applied an edit but its response was lost,
@@ -2735,7 +3041,7 @@ class SecretaryService:
                         # acknowledgement so the persisted cursor can move forward.
                         if error.code != 400 or "message is not modified" not in str(error).lower():
                             raise
-                cursor += 1
+                cursor += len(next_text)
                 if cursor >= len(units):
                     await self._finish_job(job_id)
                 else:
@@ -2812,7 +3118,9 @@ class SecretaryService:
                     (now,),
                 ).fetchall())
                 next_due = schedule[0]["next_due"] if schedule else None
-                delay = 30 if next_due is None else max(0, min(30, float(next_due) - time.time()))
+                # Job creation and rescheduling wake this worker immediately;
+                # idle databases need only a five-minute safety poll.
+                delay = 300 if next_due is None else max(0, min(300, float(next_due) - time.time()))
                 if delay > 0:
                     try:
                         await asyncio.wait_for(self.scheduler_wakeup.wait(), timeout=delay)

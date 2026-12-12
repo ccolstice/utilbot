@@ -4155,20 +4155,24 @@ async def _secretary_agent_toggle_group(chat_id: int) -> bool:
     title = next((name for group_id, name in groups if group_id == int(chat_id)), None)
     if title is None:
         raise ValueError("Group is no longer available in the Telegram account's recent dialogs.")
-    return await asyncio.to_thread(
+    selected = await asyncio.to_thread(
         AgentSessionStore.toggle_selected_chat,
         settings.secretary_owner_user_id,
         int(chat_id),
         title,
     )
+    telethon_readonly_poc.wake_monitor_for_config_change()
+    return selected
 
 
 async def _secretary_agent_toggle_monitor(chat_id: int) -> bool | None:
-    return await asyncio.to_thread(
+    monitoring = await asyncio.to_thread(
         AgentSessionStore.toggle_monitoring,
         settings.secretary_owner_user_id,
         int(chat_id),
     )
+    telethon_readonly_poc.wake_monitor_for_config_change()
+    return monitoring
 
 
 async def _secretary_agent_group_action_modes() -> dict[int, dict[str, bool]]:
@@ -4188,9 +4192,11 @@ async def _secretary_agent_toggle_group_action(chat_id: int, action: str) -> boo
             AgentArchiveStore.get_config, settings.secretary_owner_user_id,
         ) is None:
             raise RuntimeError("Для хранения памяти сначала подключи приватный архив.")
-    return await asyncio.to_thread(
+    enabled = await asyncio.to_thread(
         AgentSessionStore.toggle_group_action, settings.secretary_owner_user_id, int(chat_id), action,
     )
+    telethon_readonly_poc.wake_monitor_for_config_change()
+    return enabled
 
 
 async def _secretary_agent_reaction_candidates(page: int = 0) -> list[dict[str, Any]]:
@@ -4213,9 +4219,11 @@ async def _secretary_agent_set_archive_mode(chat_id: int, mode: str) -> str:
         AgentArchiveStore.get_config, settings.secretary_owner_user_id,
     ) is None:
         raise RuntimeError("Сначала подключи приватную группу в разделе «Архив».")
-    return await asyncio.to_thread(
+    result = await asyncio.to_thread(
         AgentSessionStore.set_archive_mode, settings.secretary_owner_user_id, int(chat_id), mode,
     )
+    telethon_readonly_poc.wake_monitor_for_config_change()
+    return result
 
 
 async def _secretary_agent_archive_groups() -> list[tuple[int, str]]:
@@ -4230,7 +4238,9 @@ async def _secretary_agent_archive_config() -> dict | None:
 
 
 async def _secretary_agent_archive_configure(chat_id: int) -> dict:
-    return await telethon_readonly_poc.configure_archive(int(chat_id))
+    result = await telethon_readonly_poc.configure_archive(int(chat_id))
+    telethon_readonly_poc.wake_monitor_for_config_change()
+    return result
 
 
 async def _secretary_agent_archive_clear() -> bool:
@@ -4242,6 +4252,7 @@ async def _secretary_agent_archive_clear() -> bool:
         await asyncio.to_thread(
             AgentSessionStore.disable_archive_dependent_modes, settings.secretary_owner_user_id,
         )
+        telethon_readonly_poc.wake_monitor_for_config_change()
     return cleared
 
 

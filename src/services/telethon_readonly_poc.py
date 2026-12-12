@@ -82,6 +82,7 @@ class TelethonReadonlyPoc:
         self._operation_lock = asyncio.Lock()
         self._monitor_config_wakeup: asyncio.Event | None = None
         self._reaction_preferences_version = 0
+        self._monitor_configuration_version = 0
 
     @property
     def enabled(self) -> bool:
@@ -93,10 +94,14 @@ class TelethonReadonlyPoc:
     def set_action_proposal_sender(self, sender) -> None:
         self._action_proposal_sender = sender
 
-    def wake_monitor_for_reaction_change(self) -> None:
-        self._reaction_preferences_version += 1
+    def wake_monitor_for_config_change(self) -> None:
+        self._monitor_configuration_version += 1
         if self._monitor_config_wakeup is not None:
             self._monitor_config_wakeup.set()
+
+    def wake_monitor_for_reaction_change(self) -> None:
+        self._reaction_preferences_version += 1
+        self.wake_monitor_for_config_change()
 
     async def _require_agent_active(self) -> None:
         if not self._settings.agent_enabled or not self.enabled or await asyncio.to_thread(AgentSessionStore.emergency_stopped):
@@ -1826,11 +1831,48 @@ class TelethonReadonlyPoc:
         dropped_metadata = 0
         owner_id = self._settings.secretary_owner_user_id
         reaction_preferences: dict[str, Any] = {}
-        reaction_preferences_refresh_at = 0.0
+        desired_ids: set[int] = set()
+        archive_config: dict[str, Any] | None = None
+        archive_modes: dict[int, str] = {}
+        group_action_modes: dict[int, dict[str, bool]] = {}
+        analysis_active = False
+        archive_active = False
+        emergency_stop = False
+        config_refresh_at = 0.0
+        loaded_configuration_version = -1
         loaded_reaction_preferences_version = -1
+        reactions_disabled_cleared = False
+        next_queue_maintenance_at = 0.0
         while True:
             try:
-                emergency_stop = await asyncio.to_thread(AgentSessionStore.emergency_stopped)
+                loop_time = asyncio.get_running_loop().time()
+                current_configuration_version = self._monitor_configuration_version
+                if (loop_time - config_refresh_at >= 300
+                        or loaded_configuration_version != current_configuration_version):
+                    emergency_stop = await asyncio.to_thread(AgentSessionStore.emergency_stopped)
+                    desired_ids = await asyncio.to_thread(AgentSessionStore.monitoring_chat_ids, owner_id)
+                    reaction_preferences = await asyncio.to_thread(AgentSessionStore.reaction_preferences, owner_id)
+                    archive_config = await asyncio.to_thread(AgentArchiveStore.get_config, owner_id)
+                    archive_modes = await asyncio.to_thread(AgentSessionStore.archive_modes, owner_id)
+                    group_action_modes = await asyncio.to_thread(AgentSessionStore.group_action_modes, owner_id)
+                    analysis_active = any(
+                        group_action_modes.get(peer_id, {}).get("auto_analysis")
+                        or group_action_modes.get(peer_id, {}).get("auto_memory")
+                        or archive_modes.get(peer_id) == "important"
+                        for peer_id in desired_ids
+                    )
+                    archive_active = any(archive_modes.get(peer_id, "none") in {"all", "important"}
+                                         for peer_id in desired_ids)
+                    config_refresh_at = loop_time
+                    loaded_configuration_version = current_configuration_version
+                    loaded_reaction_preferences_version = self._reaction_preferences_version
+                    reactions_active = bool(reaction_preferences.get("target_enabled") or reaction_preferences.get("owner_enabled"))
+                    if reactions_active:
+                        reactions_disabled_cleared = False
+                    elif not reactions_disabled_cleared:
+                        await asyncio.to_thread(AgentSessionStore.clear_pending_reactions, owner_id)
+                        reactions_disabled_cleared = True
+
                 if not self._settings.agent_enabled or not self.enabled or emergency_stop:
                     if handler_client and handler:
                         handler_client.remove_event_handler(handler)
@@ -1838,22 +1880,17 @@ class TelethonReadonlyPoc:
                         handler = None
                         monitored_ids.clear()
                     try:
-                        await asyncio.wait_for(monitor_wakeup.wait(), timeout=30)
+                        await asyncio.wait_for(monitor_wakeup.wait(), timeout=300)
                     except asyncio.TimeoutError:
                         pass
                     monitor_wakeup.clear()
                     continue
 
-                desired_ids = await asyncio.to_thread(AgentSessionStore.monitoring_chat_ids, owner_id)
-                loop_time = asyncio.get_running_loop().time()
                 current_preferences_version = self._reaction_preferences_version
-                if (loop_time - reaction_preferences_refresh_at >= 30
-                        or loaded_reaction_preferences_version != current_preferences_version):
+                if loaded_reaction_preferences_version != current_preferences_version:
                     reaction_preferences = await asyncio.to_thread(AgentSessionStore.reaction_preferences, owner_id)
-                    reaction_preferences_refresh_at = loop_time
                     loaded_reaction_preferences_version = current_preferences_version
                 reactions_active = bool(reaction_preferences.get("target_enabled") or reaction_preferences.get("owner_enabled"))
-                archive_config = await asyncio.to_thread(AgentArchiveStore.get_config, owner_id)
                 archive_chat_id = int(archive_config["archive_chat_id"]) if archive_config else None
                 if archive_config:
                     desired_ids.discard(archive_chat_id)
@@ -1867,7 +1904,7 @@ class TelethonReadonlyPoc:
                         handler = None
                         monitored_ids.clear()
                     try:
-                        await asyncio.wait_for(monitor_wakeup.wait(), timeout=30)
+                        await asyncio.wait_for(monitor_wakeup.wait(), timeout=300)
                     except asyncio.TimeoutError:
                         pass
                     monitor_wakeup.clear()
@@ -1992,6 +2029,7 @@ class TelethonReadonlyPoc:
                 # instead of sending a separate request for every event.
                 await asyncio.sleep(3)
                 monitor_wakeup.clear()
+                has_new_work = bool(pending_metadata)
                 if pending_metadata:
                     batches: dict[int, list[dict[str, Any]]] = {}
                     while pending_metadata:
@@ -2007,7 +2045,10 @@ class TelethonReadonlyPoc:
                 # Restart/overflow catch-up is processed in bounded pages. Keep
                 # the group pending when a page is full so a large backlog is
                 # drained over successive worker cycles instead of being lost.
-                checkpoints = await asyncio.to_thread(AgentSessionStore.monitoring_checkpoints, owner_id)
+                checkpoints = (
+                    await asyncio.to_thread(AgentSessionStore.monitoring_checkpoints, owner_id)
+                    if catchup_remaining else {}
+                )
                 for peer_id in list(catchup_remaining):
                     if peer_id not in desired_ids:
                         catchup_remaining.pop(peer_id, None)
@@ -2045,6 +2086,7 @@ class TelethonReadonlyPoc:
                                 ),
                             })
                         if recovered:
+                            has_new_work = True
                             await asyncio.to_thread(
                                 AgentSessionStore.record_incoming_batch, owner_id, peer_id, recovered,
                                 queue_automatic_actions=False,
@@ -2070,28 +2112,32 @@ class TelethonReadonlyPoc:
                     logger.warning("Agent monitor's bounded queue overflowed; catch-up will read missed metadata in pages (%d events dropped from memory)",
                                    dropped_metadata)
                     dropped_metadata = 0
-                await self.process_reaction_batch(owner_id)
-                if await asyncio.to_thread(AgentArchiveStore.get_config, owner_id):
-                    candidates = await asyncio.to_thread(AgentSessionStore.pending_archive_messages, owner_id, 3)
-                    for peer_id, message_id in candidates:
-                        try:
-                            result = await self.archive_selected_message(peer_id, message_id, include_media=False)
-                            status_map = {
-                                "copied": "archived",
-                                "skipped": "archive_skipped",
-                                "uncertain": "archive_uncertain",
-                                "archive_changed": "archive_uncertain",
-                                "missing": "archive_skipped",
-                            }
-                            new_status = status_map.get(result.get("status"))
-                            if new_status:
-                                await asyncio.to_thread(
-                                    AgentSessionStore.set_inbox_status, peer_id, message_id, new_status,
-                                )
-                        except Exception as exc:
-                            logger.warning("Agent archive worker item failed (%s)", type(exc).__name__)
-                if self._settings.chatgpt_agent_url and self._settings.chatgpt_agent_token:
-                    await self.process_analysis_batch(owner_id)
+                maintenance_due = loop_time >= next_queue_maintenance_at
+                if has_new_work or maintenance_due:
+                    if reactions_active:
+                        await self.process_reaction_batch(owner_id)
+                    if archive_config and archive_active:
+                        candidates = await asyncio.to_thread(AgentSessionStore.pending_archive_messages, owner_id, 3)
+                        for peer_id, message_id in candidates:
+                            try:
+                                result = await self.archive_selected_message(peer_id, message_id, include_media=False)
+                                status_map = {
+                                    "copied": "archived",
+                                    "skipped": "archive_skipped",
+                                    "uncertain": "archive_uncertain",
+                                    "archive_changed": "archive_uncertain",
+                                    "missing": "archive_skipped",
+                                }
+                                new_status = status_map.get(result.get("status"))
+                                if new_status:
+                                    await asyncio.to_thread(
+                                        AgentSessionStore.set_inbox_status, peer_id, message_id, new_status,
+                                    )
+                            except Exception as exc:
+                                logger.warning("Agent archive worker item failed (%s)", type(exc).__name__)
+                    if analysis_active and self._settings.chatgpt_agent_url and self._settings.chatgpt_agent_token:
+                        await self.process_analysis_batch(owner_id)
+                    next_queue_maintenance_at = loop_time + 60
                     if await asyncio.to_thread(AgentSessionStore.scheduled_summaries_enabled):
                         await self.process_daily_digest(owner_id)
             except asyncio.CancelledError:
