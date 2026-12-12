@@ -9,7 +9,6 @@ import random
 import re
 import threading
 import time
-import unicodedata
 import uuid
 from collections import OrderedDict
 from contextlib import suppress
@@ -28,38 +27,20 @@ from src.services.agent.reaction_emoji import (
     parse_reaction_emoji_list,
 )
 from src.services.agent.budget import AgentBudgetExceeded
+from src.services.secretary_commands import (
+    COMMAND_RE,
+    FLIP_MAP,
+    TINY_CYRILLIC_MAP,
+    TINY_MAP,
+    TYPE_CHARACTER_INTERVAL,
+    TYPE_GRAPHEMES_PER_UPDATE,
+    graphemes as _graphemes,
+    parse_duration,
+)
 
 logger = logging.getLogger(__name__)
 _DB_LOCK = threading.Lock()
 
-FLIP_MAP = str.maketrans({
-    **dict(zip("abcdefghijklmnopqrstuvwxyz", "ɐqɔpǝɟƃɥᴉɾʞןɯuodbɹsʇnʌʍxʎz")),
-    **dict(zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "∀𐐒ƆᗡƎℲפHIſꓘ˥WNOԀΌᴚS⊥∩ΛMX⅄Z")),
-    **dict(zip("0123456789", "0ƖᄅƐㄣϛ9ㄥ86")),
-    # Cyrillic has no reliable upside-down equivalents. Keep its alphabet
-    # intact; only reverse the text order instead of transliterating to Latin.
-    **{chr(codepoint): chr(codepoint) for codepoint in range(0x0400, 0x0530)},
-    **{"!": "¡", "?": "¿", ".": "˙", ",": "'", "'": ",", "(": ")", ")": "(",
-       "[": "]", "]": "[", "{": "}", "}": "{", "<": ">", ">": "<", "_": "‾", "&": "⅋", ";": "؛"},
-})
-TINY_MAP = str.maketrans({
-    **dict(zip("abcdefghijklmnopqrstuvwxyz", "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢ")),
-    **dict(zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")),
-})
-TINY_CYRILLIC_MAP = str.maketrans({
-    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "yo",
-    "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
-    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
-    "ф": "f", "х": "h", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch",
-    "ъ": "ʺ", "ы": "y", "ь": "ʹ", "э": "e", "ю": "yu", "я": "ya",
-    "А": "A", "Б": "B", "В": "V", "Г": "G", "Д": "D", "Е": "E", "Ё": "Yo",
-    "Ж": "Zh", "З": "Z", "И": "I", "Й": "Y", "К": "K", "Л": "L", "М": "M",
-    "Н": "N", "О": "O", "П": "P", "Р": "R", "С": "S", "Т": "T", "У": "U",
-    "Ф": "F", "Х": "H", "Ц": "Ts", "Ч": "Ch", "Ш": "Sh", "Щ": "Shch",
-    "Ъ": "ʺ", "Ы": "Y", "Ь": "ʹ", "Э": "E", "Ю": "Yu", "Я": "Ya",
-})
-
-COMMAND_RE = re.compile(r"^\.(mute|unmute|typing|type|del|spam|hack|flip|tiny)(?:\s+([\s\S]*))?$", re.IGNORECASE)
 AI_MODE_COMMANDS = {
     ".быдло": "bydlo",
     ".троль": "troll",
@@ -67,38 +48,11 @@ AI_MODE_COMMANDS = {
     ".решала": "reshala",
     ".все": None,
 }
-DURATION_RE = re.compile(r"^(\d+)(s|sec|сек|m|min|мин|h|час|d|д)?$", re.IGNORECASE)
-TYPE_CHARACTER_INTERVAL = 0.12
-TYPE_GRAPHEMES_PER_UPDATE = 3
 TELEGRAM_TEXT_LIMIT = 4096
 
 
 def _telegram_text_units(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
-
-
-def _graphemes(text: str) -> list[str]:
-    """Small stdlib grapheme splitter for combining marks, emoji joins and flags."""
-    result: list[str] = []
-    regional_count = 0
-    for char in text:
-        codepoint = ord(char)
-        is_regional = 0x1F1E6 <= codepoint <= 0x1F1FF
-        attaches = bool(result) and (
-            unicodedata.category(char).startswith("M")
-            or 0xFE00 <= codepoint <= 0xFE0F
-            or 0xE0100 <= codepoint <= 0xE01EF
-            or 0x1F3FB <= codepoint <= 0x1F3FF
-            or char == "\u200d"
-            or result[-1].endswith("\u200d")
-            or (is_regional and regional_count % 2 == 1)
-        )
-        if attaches:
-            result[-1] += char
-        else:
-            result.append(char)
-        regional_count = regional_count + 1 if is_regional else 0
-    return result
 
 
 def _truncate_telegram_text(text: str, max_units: int = 3900) -> str:
@@ -882,6 +836,7 @@ class SecretaryService:
         archive_config = await self.agent_archive_config_handler() if self.agent_archive_config_handler else None
         mode_label = {"none": "выкл", "important": "важное", "all": "всё"}.get(archive_mode, "выкл")
         rows = [
+            [{"text": "⌨️ Команды секретаря в группе", "callback_data": f"agent:group_commands:{peer_id}:{page}"}],
             [{"text": f"👁 Мониторинг: {'вкл' if monitoring else 'выкл'}",
               "callback_data": f"agent:monitor:{peer_id}:{page}"}],
             [{"text": f"🧠 Анализ сообщений: {'вкл' if actions.get('auto_analysis') else 'выкл'}",
@@ -1804,7 +1759,7 @@ class SecretaryService:
                     "Задача возвращена в очередь." if retried else "Эту задачу уже нельзя повторить.",
                     [[{"text": "📋 Задачи", "callback_data": "agent:tasks"},
                       {"text": "🤖 Агент", "callback_data": "agent:menu"}]], message_id)
-            elif action in {"groups", "groups_page", "group", "group_settings", "monitor", "auto_analysis", "auto_memory_info", "auto_memory_set", "archive_mode", "backfill", "backfill_custom", "backfill_custom_page", "backfill_days", "backfill_run", "archive", "archive_page", "archive_set", "archive_clear", "memory", "memory_about", "memory_add", "memory_interests", "memory_actions", "memory_scope", "memory_interests_clear", "reaction_emojis_reset", "new_prompt", "new_custom_question"} and self._agent_preflight_message():
+            elif action in {"groups", "groups_page", "group", "group_settings", "group_commands", "monitor", "auto_analysis", "auto_memory_info", "auto_memory_set", "archive_mode", "backfill", "backfill_custom", "backfill_custom_page", "backfill_days", "backfill_run", "archive", "archive_page", "archive_set", "archive_clear", "memory", "memory_about", "memory_add", "memory_interests", "memory_actions", "memory_scope", "memory_interests_clear", "reaction_emojis_reset", "new_prompt", "new_custom_question"} and self._agent_preflight_message():
                 await self._agent_menu(chat_id, message_id)
             elif action == "reaction_emojis_reset" and len(parts) == 3 and parts[2] in {"target", "owner"}:
                 self.agent_waiting_for_reaction_emoji = None
@@ -1821,6 +1776,24 @@ class SecretaryService:
                 await self._agent_groups_page(chat_id, message_id, int(parts[2]))
             elif action == "group_settings" and len(parts) in {3, 4}:
                 await self._agent_group_settings(chat_id, message_id, int(parts[2]), int(parts[3]) if len(parts) == 4 else 0)
+            elif action == "group_commands" and len(parts) in {3, 4}:
+                peer_id = int(parts[2])
+                page = int(parts[3]) if len(parts) == 4 else 0
+                await self._render_control_panel(chat_id,
+                    "⌨️ Команды секретаря в группе\n\n"
+                    "Сначала выбери группу в разделе «Группы» и включи для неё мониторинг. Потом отправляй команды в самой группе от своего Telegram-аккаунта. Личный секретарь эти группы не обрабатывает.\n\n"
+                    "• .mute — удалять новые сообщения остальных участников 1 минуту. Нужны права администратора на удаление.\n"
+                    "• .unmute — остановить mute.\n"
+                    "• .typing 30s, .typing 2m или .typing 5m — включить индикатор печати; .typing off — остановить.\n"
+                    "• .type текст — постепенно напечатать текст.\n"
+                    "• .del 60 текст — отправить текст и удалить через указанное число секунд.\n"
+                    "• .spam 3 текст — отправить от 1 до 5 раз.\n"
+                    "• .flip текст, .tiny текст, .hack.\n"
+                    "• .help — показать эту памятку в группе.\n\n"
+                    "Команды обрабатываются только в выбранных группах с включённым мониторингом и только если их отправил ты.", [
+                        [{"text": "⚙️ Настройки группы", "callback_data": f"agent:group_settings:{peer_id}:{page}"}],
+                        [{"text": "⬅️ Группы", "callback_data": f"agent:groups_page:{page}"}],
+                    ], message_id)
             elif action == "group" and len(parts) in {3, 4} and self.agent_group_toggle_handler:
                 try:
                     await self.agent_group_toggle_handler(int(parts[2]))
@@ -2764,13 +2737,7 @@ class SecretaryService:
 
     @staticmethod
     def _duration(raw: str) -> int | None:
-        match = DURATION_RE.fullmatch(raw.strip().lower())
-        if not match:
-            return None
-        amount = int(match.group(1))
-        unit = match.group(2) or "s"
-        factor = 60 if unit in {"m", "min", "мин"} else 3600 if unit in {"h", "час"} else 86400 if unit in {"d", "д"} else 1
-        return amount * factor if amount > 0 else None
+        return parse_duration(raw)
 
     async def _edit_or_send(self, connection_id: str, chat_id: int, source: dict[str, Any] | None,
                             text: str, *, delete_source: bool = False) -> int | None:
