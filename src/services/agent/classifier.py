@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from src.services.agent.agent_client import AgentClient
+from src.services.agent.archive_text import remove_code_lines
 from src.services.agent.budget import AGENT_TASK_LOCK
 
 _INSTRUCTIONS = """Классифицируй сообщения Telegram для личного агента владельца.
@@ -12,6 +13,7 @@ _INSTRUCTIONS = """Классифицируй сообщения Telegram для
 Верни только корректный JSON-объект вида {\"items\":[{\"peer_id\":-1,\"message_id\":1,\"label\":\"IGNORE\",\"reason\":\"...\"}],\"memory_updates\":[]}.
 Для каждого переданного сообщения верни ровно один результат с исходными peer_id/message_id. Ничего не пропускай и не придумывай ID.
 memory_updates: не более одной компактной записи на группу за пакет, только если у переданных сообщений этой группы есть allow_auto_memory=true и обсуждение содержит долговременный полезный факт, решение или статус. Формат записи: {\"peer_id\":-1,\"scope_type\":\"group\"|\"topic\",\"scope_key\":\"...\",\"source_message_ids\":[1],\"content\":\"...\",\"tags\":[\"...\"]}. Для group scope_key должен точно равняться peer_id строкой; для topic — начинаться с peer_id и двоеточия. Включай только ID исходных сообщений из этой же группы, которые подтверждают запись. Не создавай user/general memory автоматически. Не сохраняй личные, чувствительные или предположительные сведения об участниках. Если обновление не нужно — верни пустой список.
+Автоматические заметки пиши обычным человеческим текстом: не копируй код, SQL, команды, JSON, логи, пути к файлам или технические идентификаторы. Если важен факт о коде, кратко опиши его назначение без строк исходника.
 Метки:
 IGNORE — метка по умолчанию. Приветствия, реакции, шутки, повторы, короткие реплики, бытовая болтовня, разовые жалобы и обычное обсуждение без решения или полезного результата.
 SAVE — только конкретная долговременная информация, которую владельцу разумно найти позже: подтверждённое решение, инструкция, важная ссылка или справочный факт. Не сохраняй просто потому, что тема интересна владельцу.
@@ -119,11 +121,14 @@ async def classify_messages(client: AgentClient, owner_user_id: int,
             raise RuntimeError("Automatic group memory must use the exact group ID as its key.")
         if scope_type == "topic" and not scope_key.strip().startswith(f"{peer_id}:"):
             raise RuntimeError("Automatic topic memory must be scoped to its source group.")
+        clean_content, _ = remove_code_lines(content.strip())
+        if not clean_content:
+            continue
         tags = row.get("tags", [])
         if not isinstance(tags, list) or len(tags) > 8 or any(not isinstance(tag, str) for tag in tags):
             raise RuntimeError("SIWC returned invalid automatic memory tags.")
         seen_memory_groups.add(peer_id)
         memories.append({"peer_id": peer_id, "scope_type": scope_type, "scope_key": scope_key.strip(),
-                         "source_message_ids": clean_ids, "content": " ".join(content.split())[:1600],
+                         "source_message_ids": clean_ids, "content": " ".join(clean_content.split())[:1600],
                          "tags": [tag.strip()[:40] for tag in tags if tag.strip()][:8]})
     return {"items": result, "memory_updates": memories}
