@@ -11,6 +11,11 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from src.db.database import get_connection
+from src.services.agent.reaction_emoji import (
+    DEFAULT_OWNER_REACTIONS,
+    DEFAULT_TARGET_REACTIONS,
+    parse_reaction_emoji_list,
+)
 
 _SESSION_AAD = b"utilbot-agent-telegram-session:v1"
 _INBOX_MAX_ROWS = 5000
@@ -596,13 +601,14 @@ class AgentSessionStore:
             conn.close()
 
     @staticmethod
-    def reaction_preferences(owner_user_id: int) -> dict[str, int | bool | None]:
+    def reaction_preferences(owner_user_id: int) -> dict[str, object]:
         conn = get_connection()
         try:
             rows = conn.execute(
-                "SELECT key, value FROM agent_settings WHERE key IN (?, ?, ?, ?)",
+                "SELECT key, value FROM agent_settings WHERE key IN (?, ?, ?, ?, ?, ?)",
                 ("agent_reaction_target_user_id", "agent_reaction_target_name",
-                 "agent_reaction_target_enabled", "agent_reaction_owner_enabled"),
+                 "agent_reaction_target_enabled", "agent_reaction_owner_enabled",
+                 "agent_reaction_target_emojis", "agent_reaction_owner_emojis"),
             ).fetchall()
             values = {str(row["key"]): str(row["value"]) for row in rows}
             try:
@@ -616,7 +622,31 @@ class AgentSessionStore:
                 "target_name": values.get("agent_reaction_target_name"),
                 "target_enabled": values.get("agent_reaction_target_enabled") == "1" and target_id is not None,
                 "owner_enabled": values.get("agent_reaction_owner_enabled") == "1",
+                "target_emojis": tuple(values.get("agent_reaction_target_emojis", "").splitlines()) or DEFAULT_TARGET_REACTIONS,
+                "owner_emojis": tuple(values.get("agent_reaction_owner_emojis", "").splitlines()) or DEFAULT_OWNER_REACTIONS,
             }
+        finally:
+            conn.close()
+
+    @staticmethod
+    def set_reaction_emoji_pool(feature: str, emojis: tuple[str, ...] | None) -> None:
+        setting = {
+            "target": "agent_reaction_target_emojis",
+            "owner": "agent_reaction_owner_emojis",
+        }.get(str(feature))
+        if not setting:
+            raise ValueError("Invalid reaction feature.")
+        if emojis is not None:
+            emojis = parse_reaction_emoji_list("\n".join(emojis))
+        value = "\n".join(emojis or ())
+        conn = get_connection()
+        try:
+            conn.execute(
+                """INSERT INTO agent_settings(key, value, updated_at) VALUES (?, ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+                (setting, value, time.time()),
+            )
+            conn.commit()
         finally:
             conn.close()
 

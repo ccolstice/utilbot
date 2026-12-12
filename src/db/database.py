@@ -757,6 +757,28 @@ def init_db():
             (time.time(),),
         )
 
+    # Turn off every previously enabled automatic reaction mode and discard
+    # queued sends once, so this redesign starts paused after deployment.
+    reaction_reset = conn.execute(
+        "SELECT value FROM agent_settings WHERE key='agent_reaction_feature_reset_v1'"
+    ).fetchone()
+    if not reaction_reset:
+        now = time.time()
+        for key in ("agent_reaction_target_enabled", "agent_reaction_owner_enabled"):
+            conn.execute(
+                """INSERT INTO agent_settings(key, value, updated_at) VALUES (?, '0', ?)
+                   ON CONFLICT(key) DO UPDATE SET value='0', updated_at=excluded.updated_at""",
+                (key, now),
+            )
+        conn.execute(
+            "UPDATE agent_inbox SET reaction_status='off', reaction_next_at=NULL "
+            "WHERE reaction_status IN ('queued', 'sending')"
+        )
+        conn.execute(
+            "INSERT INTO agent_settings(key, value, updated_at) VALUES ('agent_reaction_feature_reset_v1', '1', ?)",
+            (now,),
+        )
+
     conn.commit()
     conn.close()
 
