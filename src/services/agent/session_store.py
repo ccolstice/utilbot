@@ -19,7 +19,9 @@ from src.services.agent.reaction_emoji import (
 
 _SESSION_AAD = b"utilbot-agent-telegram-session:v1"
 _INBOX_MAX_ROWS = 5000
-_INBOX_TRIM_CHECK_INTERVAL_SECONDS = 60
+# This check counts every inbox row, so keep it infrequent on the remote Turso DB.
+# The 5,000-row cap is intentionally approximate; pending work is never trimmed.
+_INBOX_TRIM_CHECK_INTERVAL_SECONDS = 15 * 60
 _last_inbox_trim_check = 0.0
 AGENT_ACCOUNT_LIMIT = 10
 AGENT_ACCOUNT_FEATURES = {
@@ -1164,6 +1166,7 @@ class AgentSessionStore:
                 target_sender_id = -1
             target_reactions_enabled = reaction_settings.get("agent_reaction_target_enabled") == "1"
             owner_reactions_enabled = reaction_settings.get("agent_reaction_owner_enabled") == "1"
+            inbox_rows = []
             for item in messages:
                 message_id = int(item["message_id"])
                 max_message_id = max(max_message_id, message_id)
@@ -1190,12 +1193,23 @@ class AgentSessionStore:
                 if not monitored and not should_react:
                     continue
                 reaction_status = "queued" if should_react else "off"
-                conn.execute(
-                    """INSERT OR IGNORE INTO agent_inbox
-                       (peer_id, message_id, message_date, sender_id, media_type, status, analysis_status, received_at, reaction_status)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                inbox_rows.append(
                     (int(peer_id), message_id, item.get("message_date"), sender_id,
-                     (item.get("media_type") or "")[:32] or None, inbox_status, analysis_status, now, reaction_status),
+                     (item.get("media_type") or "")[:32] or None, inbox_status,
+                     analysis_status, now, reaction_status)
+                )
+
+            # Each remote execute is an HTTP request with turso_serverless.
+            # Batch safely below SQLite's traditional 999-parameter limit.
+            insert_prefix = """INSERT OR IGNORE INTO agent_inbox
+                (peer_id, message_id, message_date, sender_id, media_type, status,
+                 analysis_status, received_at, reaction_status)
+                VALUES """
+            for offset in range(0, len(inbox_rows), 100):
+                batch = inbox_rows[offset:offset + 100]
+                conn.execute(
+                    insert_prefix + ",".join(["(?, ?, ?, ?, ?, ?, ?, ?, ?)"] * len(batch)),
+                    [value for row in batch for value in row],
                 )
             if max_message_id and advance_cursor and monitored:
                 conn.execute(
