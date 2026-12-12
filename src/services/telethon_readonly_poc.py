@@ -38,6 +38,16 @@ from src.services.agent.action_policy import AGENT_REACTION_POOL, ActionPolicy
 from src.services.agent.reaction_emoji import DEFAULT_OWNER_REACTIONS, DEFAULT_TARGET_REACTIONS
 from src.services.agent.digest_store import AgentDigestStore
 from src.services.agent.task_store import AgentTaskStore
+from src.services.secretary_commands import (
+    COMMAND_RE,
+    FLIP_MAP,
+    GROUP_TYPE_GRAPHEMES_PER_UPDATE,
+    GROUP_TYPE_INTERVAL,
+    TINY_CYRILLIC_MAP,
+    TINY_MAP,
+    graphemes,
+    parse_duration,
+)
 
 logger = logging.getLogger(__name__)
 AUTO_REACTION_POOL = DEFAULT_TARGET_REACTIONS
@@ -83,6 +93,8 @@ class TelethonReadonlyPoc:
         self._monitor_config_wakeup: asyncio.Event | None = None
         self._reaction_preferences_version = 0
         self._monitor_configuration_version = 0
+        self._group_mute_until: dict[int, tuple[float, int]] = {}
+        self._group_command_tasks: dict[tuple[int, str], asyncio.Task] = {}
 
     @property
     def enabled(self) -> bool:
@@ -887,11 +899,11 @@ class TelethonReadonlyPoc:
                     except FileNotFoundError:
                         pass
 
-    async def process_analysis_batch(self, owner_id: int) -> None:
+    async def process_analysis_batch(self, owner_id: int) -> bool:
         await self._require_agent_active()
         items = await asyncio.to_thread(AgentSessionStore.claim_analysis_batch, owner_id, 30)
         if not items:
-            return
+            return False
         day_key = datetime.now(timezone.utc).strftime("%Y%m%d")
         batch: list[dict[str, Any]] = []
         action_modes = await asyncio.to_thread(AgentSessionStore.group_action_modes, owner_id)
@@ -934,14 +946,14 @@ class TelethonReadonlyPoc:
             for peer_id, message_id in missing:
                 await asyncio.to_thread(AgentSessionStore.fail_analysis, peer_id, message_id)
             if not batch:
-                return
+                return False
             interests = await asyncio.to_thread(AgentSessionStore.owner_interests)
             classified = await classify_messages(client, owner_id, batch, owner_interests=interests)
         except Exception as exc:
             if isinstance(exc, AgentBudgetExceeded):
                 await asyncio.to_thread(AgentSessionStore.defer_analysis_batch, items, day_key)
                 logger.info("Automatic agent analysis deferred by the shared local request budget")
-                return
+                return False
             flood_wait = getattr(exc, "seconds", None)
             retryable = bool(flood_wait) or bool(getattr(exc, "retryable", False)) or isinstance(exc, (asyncio.TimeoutError, OSError))
             if flood_wait:
@@ -952,7 +964,7 @@ class TelethonReadonlyPoc:
                 for peer_id, message_id in items:
                     await asyncio.to_thread(AgentSessionStore.fail_analysis, peer_id, message_id)
             logger.warning("Agent message classification failed (%s)", type(exc).__name__)
-            return
+            return False
 
         if classified["memory_updates"]:
             current_modes = await asyncio.to_thread(AgentSessionStore.group_action_modes, owner_id)
@@ -979,7 +991,7 @@ class TelethonReadonlyPoc:
                     # so a retry can reconcile a send accepted just before a disconnect.
                     await asyncio.to_thread(AgentSessionStore.reset_analysis_batch, items)
                     logger.warning("Automatic group memory update failed (%s)", type(exc).__name__)
-                    return
+                    return False
 
         high_by_group: dict[int, list[int]] = {}
         for item in classified["items"]:
@@ -1013,6 +1025,7 @@ class TelethonReadonlyPoc:
                     )
                 except Exception as exc:
                     logger.warning("Agent HIGH notification failed (%s)", type(exc).__name__)
+        return len(items) >= 30
 
     async def process_reaction_batch(self, owner_id: int) -> None:
         policy = ActionPolicy(
@@ -1817,6 +1830,197 @@ class TelethonReadonlyPoc:
                 if not future.done():
                     future.cancel()
 
+    def _start_group_command_task(self, peer_id: int, kind: str, coroutine) -> None:
+        key = (int(peer_id), kind)
+        previous = self._group_command_tasks.pop(key, None)
+        if previous and not previous.done():
+            previous.cancel()
+        task = asyncio.create_task(coroutine, name=f"secretary-group-{kind}-{peer_id}")
+        self._group_command_tasks[key] = task
+
+        def finish(completed: asyncio.Task) -> None:
+            if self._group_command_tasks.get(key) is completed:
+                self._group_command_tasks.pop(key, None)
+            if completed.cancelled():
+                return
+            error = completed.exception()
+            if error:
+                logger.warning("Group Secretary task failed kind=%s peer_id=%s error=%s",
+                               kind, peer_id, type(error).__name__)
+
+        task.add_done_callback(finish)
+
+    async def _edit_group_command(self, client: TelegramClient, peer_id: int,
+                                  message_id: int, text: str) -> None:
+        try:
+            await client.edit_message(peer_id, message_id, text[:3900], parse_mode=None)
+        except Exception as exc:
+            logger.info("Group Secretary command feedback failed peer_id=%s (%s)",
+                        peer_id, type(exc).__name__)
+
+    async def _group_typewriter(self, client: TelegramClient, peer_id: int,
+                                message_id: int, value: str) -> None:
+        units = graphemes(value)
+        for cursor in range(0, len(units), GROUP_TYPE_GRAPHEMES_PER_UPDATE):
+            chunk = "".join(units[:min(cursor + GROUP_TYPE_GRAPHEMES_PER_UPDATE, len(units))])
+            await client.edit_message(peer_id, message_id, chunk[:3900], parse_mode=None)
+            if cursor + GROUP_TYPE_GRAPHEMES_PER_UPDATE < len(units):
+                await asyncio.sleep(GROUP_TYPE_INTERVAL)
+
+    async def _group_typing(self, client: TelegramClient, entity: Any, seconds: int) -> None:
+        async with client.action(entity, "typing"):
+            await asyncio.sleep(seconds)
+
+    async def _handle_group_command(self, client: TelegramClient, event: events.NewMessage.Event,
+                                    peer_id: int, entity: Any) -> bool:
+        message = event.message
+        raw = str(message.message or "").strip()
+        if raw.casefold() in {".help", ".команды"}:
+            await self._edit_group_command(client, peer_id, int(message.id),
+                "Команды секретаря в этой группе:\n"
+                "• .mute — удалять сообщения остальных участников 1 минуту (нужно право удаления)\n"
+                "• .unmute — остановить mute\n"
+                "• .typing 30s / 2m / 5m — показать «печатает»; .typing off — остановить\n"
+                "• .type текст — постепенно напечатать текст\n"
+                "• .del 60 текст — отправить свой текст и удалить через 60 секунд\n"
+                "• .spam 3 текст — отправить до 5 раз\n"
+                "• .flip текст / .tiny текст / .hack\n\n"
+                "Работает только в выбранных группах с включённым мониторингом и только по командам, отправленным тобой.")
+            return True
+        match = COMMAND_RE.match(raw)
+        if not match:
+            return False
+        command = match.group(1).lower()
+        args = (match.group(2) or "").strip()
+        message_id = int(message.id)
+
+        if command == "mute":
+            try:
+                permissions = await client.get_permissions(entity, "me")
+            except Exception as exc:
+                await self._edit_group_command(client, peer_id, message_id,
+                    f"Не смог проверить право удаления: {type(exc).__name__}. Mute не включён.")
+                return True
+            if not permissions or not bool(getattr(permissions, "delete_messages", False)):
+                await self._edit_group_command(client, peer_id, message_id,
+                    "В этой группе нет права удалять чужие сообщения, поэтому mute не включён.")
+                return True
+            self._group_mute_until[int(peer_id)] = (time.time() + 60, message_id)
+            await self._edit_group_command(client, peer_id, message_id,
+                "🔇 Mute включён на 1 минуту: секретарь будет удалять новые сообщения остальных участников.")
+            return True
+
+        if command == "unmute":
+            self._group_mute_until.pop(int(peer_id), None)
+            await self._edit_group_command(client, peer_id, message_id, "🔊 Mute выключен.")
+            return True
+
+        if command == "typing":
+            key = (int(peer_id), "typing")
+            if args.casefold() in {"off", "stop", "0", "выкл", "стоп"}:
+                task = self._group_command_tasks.pop(key, None)
+                if task and not task.done():
+                    task.cancel()
+                await self._edit_group_command(client, peer_id, message_id, "⏹ Индикатор печати остановлен.")
+                return True
+            seconds = parse_duration(args)
+            if seconds is None or seconds > 300:
+                await self._edit_group_command(client, peer_id, message_id,
+                    "Укажи время до 5 минут: .typing 30s, .typing 2m или .typing 5m. Чтобы остановить: .typing off.")
+                return True
+            self._start_group_command_task(int(peer_id), "typing", self._group_typing(client, entity, seconds))
+            await self._edit_group_command(client, peer_id, message_id,
+                f"⌨️ Индикатор печати включён на {seconds} сек.")
+            return True
+
+        if command in {"type", "flip", "tiny", "del", "spam"} and not args:
+            await self._edit_group_command(client, peer_id, message_id, f"Формат: .{command} текст")
+            return True
+
+        if command == "type":
+            if len(args) > 3900:
+                await self._edit_group_command(client, peer_id, message_id, "Слишком длинно: максимум 3900 символов.")
+                return True
+            self._start_group_command_task(int(peer_id), "type",
+                self._group_typewriter(client, int(peer_id), message_id, args))
+            return True
+
+        if command == "flip":
+            result = args.translate(FLIP_MAP)[::-1]
+            await self._edit_group_command(client, peer_id, message_id, result)
+            return True
+
+        if command == "tiny":
+            result = args.translate(TINY_CYRILLIC_MAP).translate(TINY_MAP)
+            await self._edit_group_command(client, peer_id, message_id, result)
+            return True
+
+        if command == "del":
+            delete_match = re.match(r"^(?:(\d+)\s+)?([\s\S]+)$", args)
+            seconds = int(delete_match.group(1) or 100) if delete_match else 100
+            text = (delete_match.group(2) if delete_match else args).strip()
+            if not text or len(text) > 3900 or not 1 <= seconds <= 86400:
+                await self._edit_group_command(client, peer_id, message_id,
+                    "Формат: .del 60 текст. Время — от 1 секунды до 24 часов, текст — до 3900 символов.")
+                return True
+            await self._edit_group_command(client, peer_id, message_id, text)
+
+            async def delete_later() -> None:
+                await asyncio.sleep(seconds)
+                await client.delete_messages(entity, message_id)
+
+            self._start_group_command_task(int(peer_id), f"delete-{message_id}", delete_later())
+            return True
+
+        if command == "spam":
+            spam_match = re.match(r"^(\d+)\s+([\s\S]+)$", args)
+            if not spam_match:
+                await self._edit_group_command(client, peer_id, message_id, "Формат: .spam 3 текст (от 1 до 5 раз).")
+                return True
+            count, text = int(spam_match.group(1)), spam_match.group(2).strip()
+            if not 1 <= count <= 5 or not text or len(text) > 3900:
+                await self._edit_group_command(client, peer_id, message_id, "Разрешено от 1 до 5 отправок; текст — до 3900 символов.")
+                return True
+            await client.delete_messages(entity, message_id)
+            for index in range(count):
+                await client.send_message(entity, text, parse_mode=None, link_preview=False)
+                if index + 1 < count:
+                    await asyncio.sleep(0.35)
+            return True
+
+        if command == "hack":
+            stages = ["Подключаюсь к серверу…", "Проверяю уровень доступа…", "Загружаю мемы…", "Взлом завершён: доступ к мемам получен 😎"]
+            await self._edit_group_command(client, peer_id, message_id, stages[0])
+
+            async def play_hack() -> None:
+                for stage in stages[1:]:
+                    await asyncio.sleep(0.6)
+                    await client.edit_message(peer_id, message_id, stage, parse_mode=None)
+
+            self._start_group_command_task(int(peer_id), "hack", play_hack())
+            return True
+
+        return False
+
+    async def _apply_group_mute(self, client: TelegramClient, entity: Any,
+                                peer_id: int, message: Any) -> bool:
+        mute = self._group_mute_until.get(int(peer_id))
+        if not mute or bool(getattr(message, "out", False)):
+            return False
+        expires_at, command_id = mute
+        if expires_at <= time.time():
+            self._group_mute_until.pop(int(peer_id), None)
+            return False
+        try:
+            await client.delete_messages(entity, int(message.id))
+            return True
+        except Exception as exc:
+            self._group_mute_until.pop(int(peer_id), None)
+            await self._edit_group_command(client, int(peer_id), command_id,
+                "Mute остановлен: Telegram больше не разрешает удалять сообщения в этой группе.")
+            logger.warning("Group mute deletion failed peer_id=%s error=%s", peer_id, type(exc).__name__)
+            return False
+
     async def monitor_selected_groups(self) -> None:
         """Watch opted-in groups and globally route only explicitly targeted reaction events."""
         client: TelegramClient | None = None
@@ -1843,6 +2047,7 @@ class TelethonReadonlyPoc:
         loaded_reaction_preferences_version = -1
         reactions_disabled_cleared = False
         next_queue_maintenance_at = 0.0
+        analysis_due_at: float | None = None
         while True:
             try:
                 loop_time = asyncio.get_running_loop().time()
@@ -1863,6 +2068,8 @@ class TelethonReadonlyPoc:
                     )
                     archive_active = any(archive_modes.get(peer_id, "none") in {"all", "important"}
                                          for peer_id in desired_ids)
+                    if analysis_active and self._settings.chatgpt_agent_url and self._settings.chatgpt_agent_token:
+                        analysis_due_at = loop_time + 15
                     config_refresh_at = loop_time
                     loaded_configuration_version = current_configuration_version
                     loaded_reaction_preferences_version = self._reaction_preferences_version
@@ -1874,6 +2081,10 @@ class TelethonReadonlyPoc:
                         reactions_disabled_cleared = True
 
                 if not self._settings.agent_enabled or not self.enabled or emergency_stop:
+                    for task in list(self._group_command_tasks.values()):
+                        task.cancel()
+                    self._group_command_tasks.clear()
+                    self._group_mute_until.clear()
                     if handler_client and handler:
                         handler_client.remove_event_handler(handler)
                         handler_client = None
@@ -1895,6 +2106,10 @@ class TelethonReadonlyPoc:
                 if archive_config:
                     desired_ids.discard(archive_chat_id)
                 if not desired_ids and not reactions_active:
+                    for task in list(self._group_command_tasks.values()):
+                        task.cancel()
+                    self._group_command_tasks.clear()
+                    self._group_mute_until.clear()
                     pending_metadata.clear()
                     catchup_remaining.clear()
                     catchup_last_run.clear()
@@ -1939,6 +2154,14 @@ class TelethonReadonlyPoc:
                     continue
 
                 if desired_ids != monitored_ids or handler is None:
+                    removed_group_ids = monitored_ids - desired_ids
+                    for peer_id in removed_group_ids:
+                        self._group_mute_until.pop(peer_id, None)
+                    for key, task in list(self._group_command_tasks.items()):
+                        if key[0] in removed_group_ids:
+                            self._group_command_tasks.pop(key, None)
+                            if not task.done():
+                                task.cancel()
                     for peer_id in desired_ids - monitored_ids:
                         catchup_remaining.setdefault(peer_id, 500)
                     if handler:
@@ -1972,6 +2195,20 @@ class TelethonReadonlyPoc:
                             int(message.sender_id) if message.sender_id is not None else None
                         )
                         watched_group = peer_id in desired_ids
+                        if watched_group:
+                            if await self._apply_group_mute(client, event.chat or entity_by_peer.get(peer_id),
+                                                            peer_id, message):
+                                return
+                            if is_outgoing and sender_id == int(owner_id):
+                                try:
+                                    command_entity = entity_by_peer.get(peer_id) or event.chat
+                                    if command_entity is None:
+                                        command_entity = await client.get_entity(peer_id)
+                                    if await self._handle_group_command(client, event, peer_id, command_entity):
+                                        return
+                                except Exception as exc:
+                                    logger.warning("Group Secretary command failed peer_id=%s error=%s",
+                                                   peer_id, type(exc).__name__)
                         target_message = (
                             bool(reaction_preferences.get("target_enabled"))
                             and sender_id is not None
@@ -2021,13 +2258,21 @@ class TelethonReadonlyPoc:
                         "Agent read-only monitor active selected_groups=%s global_reactions=%s",
                         len(entity_by_peer), reactions_active,
                     )
+                wait_timeout = 30.0
+                if (analysis_active and analysis_due_at is not None
+                        and self._settings.chatgpt_agent_url and self._settings.chatgpt_agent_token):
+                    wait_timeout = min(wait_timeout, max(
+                        0.1, analysis_due_at - asyncio.get_running_loop().time(),
+                    ))
+                woke_for_event = False
                 try:
-                    await asyncio.wait_for(monitor_wakeup.wait(), timeout=30)
+                    woke_for_event = await asyncio.wait_for(monitor_wakeup.wait(), timeout=wait_timeout)
                 except asyncio.TimeoutError:
                     pass
                 # Let a short burst of group messages form one SIWC batch
                 # instead of sending a separate request for every event.
-                await asyncio.sleep(3)
+                if woke_for_event and pending_metadata:
+                    await asyncio.sleep(3)
                 monitor_wakeup.clear()
                 has_new_work = bool(pending_metadata)
                 if pending_metadata:
@@ -2041,6 +2286,11 @@ class TelethonReadonlyPoc:
                             advance_cursor=peer_id not in catchup_remaining,
                             queue_reactions=self._settings.agent_allow_reactions and self._settings.agent_enabled,
                         )
+                    if analysis_active and self._settings.chatgpt_agent_url and self._settings.chatgpt_agent_token:
+                        # The database keeps a 15-second batching window. Wake at
+                        # that exact eligibility point instead of sleeping up to
+                        # another full 30-second monitor interval.
+                        analysis_due_at = asyncio.get_running_loop().time() + 16
 
                 # Restart/overflow catch-up is processed in bounded pages. Keep
                 # the group pending when a page is full so a large backlog is
@@ -2112,8 +2362,10 @@ class TelethonReadonlyPoc:
                     logger.warning("Agent monitor's bounded queue overflowed; catch-up will read missed metadata in pages (%d events dropped from memory)",
                                    dropped_metadata)
                     dropped_metadata = 0
-                maintenance_due = loop_time >= next_queue_maintenance_at
-                if has_new_work or maintenance_due:
+                current_loop_time = asyncio.get_running_loop().time()
+                analysis_due = analysis_due_at is not None and current_loop_time >= analysis_due_at
+                maintenance_due = current_loop_time >= next_queue_maintenance_at
+                if has_new_work or maintenance_due or analysis_due:
                     if reactions_active:
                         await self.process_reaction_batch(owner_id)
                     if archive_config and archive_active:
@@ -2136,7 +2388,11 @@ class TelethonReadonlyPoc:
                             except Exception as exc:
                                 logger.warning("Agent archive worker item failed (%s)", type(exc).__name__)
                     if analysis_active and self._settings.chatgpt_agent_url and self._settings.chatgpt_agent_token:
-                        await self.process_analysis_batch(owner_id)
+                        more_analysis = await self.process_analysis_batch(owner_id)
+                        if more_analysis:
+                            analysis_due_at = asyncio.get_running_loop().time() + 0.1
+                        elif analysis_due:
+                            analysis_due_at = None
                     next_queue_maintenance_at = loop_time + 60
                     if await asyncio.to_thread(AgentSessionStore.scheduled_summaries_enabled):
                         await self.process_daily_digest(owner_id)
@@ -2207,6 +2463,14 @@ class TelethonReadonlyPoc:
                 await login_task
             except asyncio.CancelledError:
                 pass
+        command_tasks = list(self._group_command_tasks.values())
+        self._group_command_tasks.clear()
+        self._group_mute_until.clear()
+        for task in command_tasks:
+            if not task.done():
+                task.cancel()
+        if command_tasks:
+            await asyncio.gather(*command_tasks, return_exceptions=True)
         if self._client is not None:
             try:
                 await self._client.disconnect()
