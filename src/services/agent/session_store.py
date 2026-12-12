@@ -19,9 +19,9 @@ from src.services.agent.reaction_emoji import (
 
 _SESSION_AAD = b"utilbot-agent-telegram-session:v1"
 _INBOX_MAX_ROWS = 5000
-# This check counts every inbox row, so keep it infrequent on the remote Turso DB.
-# The 5,000-row cap is intentionally approximate; pending work is never trimmed.
-_INBOX_TRIM_CHECK_INTERVAL_SECONDS = 15 * 60
+# COUNT(*) scans the inbox on remote Turso. Keep the cap approximate and check
+# hourly; pending work is never trimmed, and new rows trigger a fresh check.
+_INBOX_TRIM_CHECK_INTERVAL_SECONDS = 60 * 60
 _last_inbox_trim_check = 0.0
 AGENT_ACCOUNT_LIMIT = 10
 AGENT_ACCOUNT_FEATURES = {
@@ -107,9 +107,54 @@ def _trim_agent_inbox(conn) -> None:
     )
 
 
+def _clear_unneeded_queued_analysis(conn, owner_user_id: int, peer_id: int) -> None:
+    """Release queued rows when no enabled feature will consume their analysis."""
+    modes = conn.execute(
+        """SELECT auto_analysis, auto_memory, archive_mode FROM agent_groups
+           WHERE owner_user_id=? AND peer_id=? AND enabled=1""",
+        (int(owner_user_id), int(peer_id)),
+    ).fetchone()
+    if modes and (bool(modes["auto_analysis"]) or bool(modes["auto_memory"])
+                  or str(modes["archive_mode"] or "none") == "important"):
+        return
+    conn.execute(
+        """UPDATE agent_inbox SET analysis_status='idle', analysis_reason=NULL
+           WHERE peer_id=? AND analysis_status='queued'""",
+        (int(peer_id),),
+    )
+
+
 class AgentSessionStore:
     def __init__(self, encryption_key: str):
         self._encryption_key = encryption_key
+
+    @staticmethod
+    def selected_group_settings(owner_user_id: int) -> list[dict[str, object]]:
+        """Return the owner's selected groups and their controls in one local DB read."""
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                """SELECT s.chat_id, s.title, COALESCE(g.enabled, 1) AS enabled,
+                          COALESCE(g.monitor_enabled, 0) AS monitor_enabled,
+                          COALESCE(g.archive_mode, 'none') AS archive_mode,
+                          COALESCE(g.auto_analysis, 0) AS auto_analysis,
+                          COALESCE(g.auto_memory, 0) AS auto_memory
+                   FROM agent_selected_chats s
+                   LEFT JOIN agent_groups g
+                     ON g.owner_user_id=s.owner_user_id AND g.peer_id=s.chat_id
+                   WHERE s.owner_user_id=?
+                   ORDER BY LOWER(s.title), s.chat_id LIMIT 300""",
+                (int(owner_user_id),),
+            ).fetchall()
+            return [
+                {"chat_id": int(row["chat_id"]), "title": str(row["title"] or "Группа"),
+                 "enabled": bool(row["enabled"]), "monitor_enabled": bool(row["monitor_enabled"]),
+                 "archive_mode": str(row["archive_mode"] or "none"),
+                 "auto_analysis": bool(row["auto_analysis"]), "auto_memory": bool(row["auto_memory"])}
+                for row in rows
+            ]
+        finally:
+            conn.close()
 
     def load_session(self, owner_user_id: int) -> str | None:
         conn = get_connection()
@@ -834,6 +879,7 @@ class AgentSessionStore:
                     "UPDATE agent_inbox SET reaction_status='off' WHERE peer_id=? AND reaction_status='queued'",
                     (int(chat_id),),
                 )
+                _clear_unneeded_queued_analysis(conn, owner_user_id, chat_id)
                 selected = False
             else:
                 conn.execute(
@@ -954,6 +1000,7 @@ class AgentSessionStore:
                     "WHERE peer_id=? AND status='archive_pending'",
                     (int(chat_id),),
                 )
+                _clear_unneeded_queued_analysis(conn, owner_user_id, chat_id)
             elif mode == "important":
                 conn.execute(
                     """UPDATE agent_inbox SET status='archive_skipped'
@@ -1025,6 +1072,8 @@ class AgentSessionStore:
                 f"UPDATE agent_groups SET {column}=?, updated_at=? WHERE owner_user_id=? AND peer_id=?",
                 (1 if enabled else 0, now, int(owner_user_id), int(chat_id)),
             )
+            if not enabled:
+                _clear_unneeded_queued_analysis(conn, owner_user_id, chat_id)
             conn.commit()
             return enabled
         finally:

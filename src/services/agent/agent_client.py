@@ -10,7 +10,40 @@ import aiohttp
 from src.services.agent.budget import AgentBudgetExceeded, AgentRequestBudget
 from src.services.agent.session_store import AgentSessionStore
 
-_GLOBAL_AGENT_REQUEST_LOCK = asyncio.Lock()
+class _PriorityRequestGate:
+    """Serialize endpoint calls while letting manual owner requests cut in line."""
+
+    def __init__(self) -> None:
+        self._condition = asyncio.Condition()
+        self._active = False
+        self._manual_waiters = 0
+
+    async def acquire(self, request_kind: str) -> float:
+        started = asyncio.get_running_loop().time()
+        if request_kind == "manual":
+            async with self._condition:
+                self._manual_waiters += 1
+                try:
+                    while self._active:
+                        await self._condition.wait()
+                    self._active = True
+                finally:
+                    self._manual_waiters -= 1
+                    self._condition.notify_all()
+        else:
+            async with self._condition:
+                while self._active or self._manual_waiters:
+                    await self._condition.wait()
+                self._active = True
+        return asyncio.get_running_loop().time() - started
+
+    async def release(self) -> None:
+        async with self._condition:
+            self._active = False
+            self._condition.notify_all()
+
+
+_GLOBAL_AGENT_REQUEST_LOCK = _PriorityRequestGate()
 logger = logging.getLogger(__name__)
 
 
@@ -43,11 +76,17 @@ class AgentClient:
                       reasoning_effort: str = "low", request_kind: str = "manual") -> dict:
         # The SIWC account is shared by the existing personal bots. Serialize
         # every request so automatic monitoring cannot flood a manual task.
-        async with _GLOBAL_AGENT_REQUEST_LOCK:
+        queue_wait = await _GLOBAL_AGENT_REQUEST_LOCK.acquire(request_kind)
+        if queue_wait >= 1:
+            logger.info("Secretary Agent request queue wait request_kind=%s wait_seconds=%.2f",
+                        request_kind, queue_wait)
+        try:
             return await self._respond_locked(
                 user_id=user_id, request_id=request_id, input_items=input_items,
                 tools=tools, reasoning_effort=reasoning_effort, request_kind=request_kind,
             )
+        finally:
+            await _GLOBAL_AGENT_REQUEST_LOCK.release()
 
     async def _respond_locked(self, *, user_id: int, request_id: str, input_items: list[dict], tools: list[dict],
                               reasoning_effort: str = "low", request_kind: str = "manual") -> dict:

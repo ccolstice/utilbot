@@ -98,6 +98,8 @@ Turso can be used as the active database with `DATABASE_BACKEND=turso`. Set `TUR
 
 The optional secretary bot runs beside UtilBot in this same Render service. In Render → `gembabot` → Environment, add `SECRETARY_BOT_TOKEN` with the token from BotFather for the new bot, and `SECRETARY_OWNER_USER_ID` with your numeric Telegram user ID (the same ID used in `OWNER_USER_IDS`). Keep the existing `BOT_TOKEN` unchanged. The secretary's recent-chat list and timed actions use the currently configured database, including Turso when `DATABASE_BACKEND=turso`.
 
+The owner-only Secretary Mini App is served at `/secretary/` by this same Render service; it is separate from UtilBot's `/miniapp/`. The Secretary bot adds a “Панель управления” Web App button to its private `/start` keyboard and configures the chat menu button. Render's `RENDER_EXTERNAL_URL` supplies the default HTTPS address; set `SECRETARY_MINI_APP_URL` only when using a custom domain. The panel authenticates Telegram `initData` against the Secretary bot token and only permits `SECRETARY_OWNER_USER_ID`.
+
 ## Personal Telegram account and Secretary Agent (owner only)
 
 This owner-only agent runs inside the existing Render service; it does not add another bot or service. The Telegram session is encrypted with AES-256-GCM before it is stored in the configured Turso database. Keep the encryption key only in Render Environment and a private owner-controlled backup. After the code is deployed, set these Render Environment values:

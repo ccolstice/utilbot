@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#10131e">
+  <title>Секретарь · панель</title>
+  <link rel="stylesheet" href="/secretary/styles.css?v=1">
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script src="/secretary/app.js?v=1" defer></script>
+</head>
+<body>
+  <div class="ambient ambient-a"></div><div class="ambient ambient-b"></div>
+  <main class="shell">
+    <header class="hero">
+      <div class="hero-mark" aria-hidden="true">✦</div>
+      <div class="hero-copy"><span class="eyebrow">ТВОЙ ЛИЧНЫЙ ПОМОЩНИК</span><h1>Секретарь<span>✧</span></h1><p>Все настройки — в одном уютном месте.</p></div>
+      <button class="icon-button" id="refresh" type="button" aria-label="Обновить">↻</button>
+    </header>
+    <div id="notice" class="notice" hidden></div>
+    <section class="welcome-card">
+      <div><span class="welcome-kicker">ПАНЕЛЬ УПРАВЛЕНИЯ</span><h2>Что настроим сегодня?</h2><p>Выбери личные диалоги или групповые функции агента.</p></div>
+      <div class="welcome-sparkle" aria-hidden="true">✺</div>
+    </section>
+    <nav class="tabs" aria-label="Разделы секретаря">
+      <button class="tab active" data-tab="business" type="button"><span>☁</span><b>Личные чаты</b><small>Business</small></button>
+      <button class="tab" data-tab="groups" type="button"><span>✿</span><b>Группы</b><small>Agent</small></button>
+    </nav>
+    <section id="business-panel" class="panel active" aria-labelledby="business-heading">
+      <div class="section-heading"><div><span class="section-label">BUSINESS</span><h2 id="business-heading">Секретарь в личке</h2></div><span id="business-count" class="count-pill">—</span></div>
+      <p class="section-description">Выбери диалог и режим. Пока режим включён, секретарь автоматически отвечает входящим сообщениями в этом Business-чате.</p>
+      <div id="business-list" class="card-list"><div class="loading-card">Загружаю диалоги…</div></div>
+    </section>
+    <section id="groups-panel" class="panel" aria-labelledby="groups-heading">
+      <div class="section-heading"><div><span class="section-label">SECRETARY AGENT</span><h2 id="groups-heading">Функции в группах</h2></div><span id="groups-count" class="count-pill">—</span></div>
+      <p class="section-description">Выбери группу, чтобы включить только нужные функции. Каждая настройка действует отдельно.</p>
+      <div id="agent-status" class="status-card"></div>
+      <div id="group-list" class="card-list"><div class="loading-card">Загружаю группы…</div></div>
+      <section class="reactions-card">
+        <div class="reaction-heading"><span class="feature-icon pink">♡</span><div><h3>Реакции в группах</h3><p>Для твоих сообщений и выбранного человека.</p></div></div>
+        <div id="reaction-controls"></div>
+      </section>
+    </section>
+    <footer><span class="footer-star">✦</span> Настройки сохраняются сразу <span class="footer-star">✦</span></footer>
+  </main>
+  <dialog id="chat-dialog" class="sheet"><form method="dialog"><button class="close-button" aria-label="Закрыть">×</button></form><div id="dialog-content"></div></dialog>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
