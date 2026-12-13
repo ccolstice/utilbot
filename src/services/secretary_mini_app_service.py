@@ -21,12 +21,6 @@ BUSINESS_MODES = {
     None: "Выключен", "bydlo": "Быдло", "troll": "Тролль",
     "office": "Офис", "reshala": "Решала",
 }
-ACCOUNT_FEATURE_LABELS = {
-    "monitor": "Мониторинг групп", "reactions": "Реакции", "archive": "Архив и загрузка истории",
-    "analysis": "Чтение и AI-анализ", "replies": "Отправка ответов", "memory": "Память",
-}
-
-
 class SecretaryMiniAppService:
     """Owner-only Telegram Mini App for Business chats and Secretary Agent groups."""
 
@@ -43,9 +37,12 @@ class SecretaryMiniAppService:
         app.router.add_get("/api/secretary/group-candidates", self.group_candidates)
         app.router.add_get("/api/secretary/reaction-candidates", self.reaction_candidates)
         app.router.add_post("/api/secretary/business/{chat_id:\\d+}", self.set_business_mode)
-        app.router.add_post("/api/secretary/groups/{chat_id:\\d+}", self.set_group_feature)
+        # Telegram supergroup IDs are negative (for example -100123...).
+        # Accept the sign so feature toggles reach set_group_feature instead
+        # of returning a misleading 404.
+        app.router.add_post("/api/secretary/groups/{chat_id:-?\\d+}", self.set_group_feature)
         app.router.add_post("/api/secretary/reactions", self.set_reactions)
-        app.router.add_post("/api/secretary/accounts/assignment", self.set_account_assignment)
+        app.router.add_post("/api/secretary/accounts/select", self.select_account_profile)
         app.router.add_post("/api/secretary/agent-control", self.set_agent_control)
         app.router.add_get("/api/secretary/tasks", self.list_tasks)
         app.router.add_post("/api/secretary/tasks", self.create_task)
@@ -91,14 +88,18 @@ class SecretaryMiniAppService:
 
     async def get_state(self, request: web.Request) -> web.Response:
         owner_id = self._authenticate(request)
+        requested = request.query.get("account_id")
+        try:
+            account_id = await asyncio.to_thread(
+                AgentSessionStore.validate_profile_account, owner_id, int(requested),
+            ) if requested else await asyncio.to_thread(AgentSessionStore.profile_account_id, owner_id)
+        except (ValueError, TypeError):
+            raise web.HTTPBadRequest(text="Выбранный Telegram-аккаунт недоступен.")
         business = await self.secretary.miniapp_business_chats()
-        groups = await asyncio.to_thread(AgentSessionStore.selected_group_settings, owner_id)
-        reactions = await asyncio.to_thread(AgentSessionStore.reaction_preferences, owner_id)
+        groups = await asyncio.to_thread(AgentSessionStore.selected_group_settings, owner_id, account_id)
+        reactions = await asyncio.to_thread(AgentSessionStore.reaction_preferences, owner_id, account_id)
         archive = await asyncio.to_thread(AgentArchiveStore.get_config, owner_id)
-        accounts, assignments = await asyncio.gather(
-            asyncio.to_thread(AgentSessionStore.list_telegram_accounts, owner_id),
-            asyncio.to_thread(AgentSessionStore.account_feature_assignments, owner_id),
-        )
+        accounts = await asyncio.to_thread(AgentSessionStore.list_telegram_accounts, owner_id)
         digest_enabled, request_budget_enabled = await asyncio.gather(
             asyncio.to_thread(AgentSessionStore.scheduled_summaries_enabled),
             asyncio.to_thread(AgentSessionStore.request_budget_enabled),
@@ -117,9 +118,9 @@ class SecretaryMiniAppService:
                           "username": row.get("telegram_username"),
                           "name": row.get("first_name") or row.get("telegram_username") or str(row["telegram_user_id"]),
                           "enabled": bool(row.get("enabled", 1)),
-                          "primary": int(row["telegram_user_id"]) == owner_id}
+                          "primary": bool(row.get("primary"))}
                          for row in accounts],
-            "account_assignments": assignments,
+            "selected_account_id": account_id,
             "agent": {"enabled": bool(self.agent.enabled),
                       "analysis_enabled": bool(self.settings.agent_enabled),
                       "emergency_stop": await asyncio.to_thread(AgentSessionStore.emergency_stopped),
@@ -148,36 +149,42 @@ class SecretaryMiniAppService:
         owner_id = self._authenticate(request)
         body = await self._json_body(request)
         try:
+            account_id = await asyncio.to_thread(
+                AgentSessionStore.validate_profile_account, owner_id, int(body["account_id"]),
+            ) if body.get("account_id") is not None else await asyncio.to_thread(AgentSessionStore.profile_account_id, owner_id)
+        except (ValueError, TypeError):
+            raise web.HTTPBadRequest(text="Выбранный Telegram-аккаунт недоступен.")
+        try:
             chat_id = int(request.match_info["chat_id"])
         except ValueError:
             raise web.HTTPBadRequest(text="Некорректная группа.")
-        rows = await __import__("asyncio").to_thread(AgentSessionStore.selected_group_settings, owner_id)
+        rows = await asyncio.to_thread(AgentSessionStore.selected_group_settings, owner_id, account_id)
         group = next((item for item in rows if item["chat_id"] == chat_id), None)
         action, value = body.get("action"), body.get("value")
         try:
             if action == "selected" and isinstance(value, bool):
-                candidates = await self.secretary.agent_groups_handler()
+                candidates = await self.secretary.agent_groups_handler(account_id)
                 candidate = next((item for item in candidates if int(item[0]) == chat_id), None)
                 if candidate is None:
                     raise ValueError("Группа больше не найдена в недавних диалогах Telegram.")
                 currently_selected = bool(candidate[2])
                 if currently_selected != value:
-                    await self.secretary.agent_group_toggle_handler(chat_id)
+                    await self.secretary.agent_group_toggle_handler(chat_id, account_id)
                 self.agent.wake_monitor_for_config_change()
                 return self._no_store({"ok": True, "selected": value})
             if not group:
                 raise web.HTTPForbidden(text="Группа не выбрана в Secretary Agent.")
             if action == "monitor" and isinstance(value, bool):
                 if bool(group["monitor_enabled"]) != value:
-                    result = await self.secretary.agent_monitor_toggle_handler(chat_id)
+                    result = await self.secretary.agent_monitor_toggle_handler(chat_id, account_id)
                     if result is False:
                         raise RuntimeError("Не удалось изменить мониторинг группы.")
             elif action == "archive_mode" and value in {"none", "important", "all"}:
-                await self.secretary.agent_archive_mode_set_handler(chat_id, value)
+                await self.secretary.agent_archive_mode_set_handler(chat_id, value, account_id)
             elif action in {"analysis", "memory"} and isinstance(value, bool):
                 current = bool(group["auto_analysis"] if action == "analysis" else group["auto_memory"])
                 if current != value:
-                    await self.secretary.agent_group_action_toggle_handler(chat_id, action)
+                    await self.secretary.agent_group_action_toggle_handler(chat_id, action, account_id)
             else:
                 raise web.HTTPBadRequest(text="Неизвестная настройка группы.")
         except web.HTTPException:
@@ -188,51 +195,65 @@ class SecretaryMiniAppService:
 
     async def group_candidates(self, request: web.Request) -> web.Response:
         self._authenticate(request)
+        owner_id = int(self.settings.secretary_owner_user_id)
+        try:
+            account_id = await asyncio.to_thread(
+                AgentSessionStore.validate_profile_account, owner_id, int(request.query["account_id"]),
+            ) if request.query.get("account_id") else await asyncio.to_thread(AgentSessionStore.profile_account_id, owner_id)
+        except (ValueError, TypeError):
+            raise web.HTTPBadRequest(text="Выбранный Telegram-аккаунт недоступен.")
         if not self.secretary.agent_groups_handler:
             raise web.HTTPServiceUnavailable(text="Список Telegram-групп пока недоступен.")
         try:
-            groups = await self.secretary.agent_groups_handler()
+            groups = await self.secretary.agent_groups_handler(account_id)
         except Exception as exc:
             raise web.HTTPBadGateway(text=f"Не удалось загрузить список диалогов Telegram ({type(exc).__name__}).")
+        selected_ids = await asyncio.to_thread(AgentSessionStore.selected_chat_ids, owner_id, account_id)
         return self._no_store({"groups": [
             {"chat_id": int(chat_id), "title": str(title or "Группа")[:200],
-             "selected": bool(selected), "monitor_enabled": bool(monitoring)}
+             "selected": int(chat_id) in selected_ids, "monitor_enabled": bool(monitoring)}
             for chat_id, title, selected, monitoring in groups
         ]})
 
     async def set_reactions(self, request: web.Request) -> web.Response:
         owner_id = self._authenticate(request)
         body = await self._json_body(request)
+        try:
+            account_id = await asyncio.to_thread(
+                AgentSessionStore.validate_profile_account, owner_id, int(body["account_id"]),
+            ) if body.get("account_id") is not None else await asyncio.to_thread(AgentSessionStore.profile_account_id, owner_id)
+        except (ValueError, TypeError):
+            raise web.HTTPBadRequest(text="Выбранный Telegram-аккаунт недоступен.")
         feature = body.get("feature")
         try:
             if feature in {"owner", "target"} and isinstance(body.get("enabled"), bool):
                 if body["enabled"] and (not self.settings.agent_allow_reactions or not self.settings.agent_enabled):
                     raise ValueError("В Render выключены AGENT_ENABLED или AGENT_ALLOW_REACTIONS.")
                 await asyncio.to_thread(
-                    AgentSessionStore.set_reaction_feature, owner_id, feature, body["enabled"],
+                    AgentSessionStore.set_reaction_feature, owner_id, feature, body["enabled"], account_id,
                 )
                 self.secretary.agent_reaction_preferences_changed_handler()
             elif feature in {"owner", "target"} and isinstance(body.get("emojis"), str):
                 emojis = parse_reaction_emoji_list(body["emojis"])
                 await asyncio.to_thread(
-                    AgentSessionStore.set_reaction_emoji_pool, feature, emojis,
+                    AgentSessionStore.set_reaction_emoji_pool, feature, emojis, owner_id, account_id,
                 )
                 self.secretary.agent_reaction_preferences_changed_handler()
             elif feature in {"owner", "target"} and body.get("every") is not None:
                 await asyncio.to_thread(
-                    AgentSessionStore.set_reaction_frequency, owner_id, feature, int(body["every"]),
+                    AgentSessionStore.set_reaction_frequency, owner_id, feature, int(body["every"]), account_id,
                 )
                 self.secretary.agent_reaction_preferences_changed_handler()
             elif feature == "target_user":
                 target_id = int(body.get("user_id") or 0)
                 is_recent = await asyncio.to_thread(
-                    AgentSessionStore.is_recent_reaction_sender, owner_id, target_id,
+                    AgentSessionStore.is_recent_reaction_sender, owner_id, target_id, account_id,
                 )
                 if not is_recent:
                     raise ValueError("Выбери пользователя из недавних участников группы.")
                 display_name = str(body.get("display_name") or target_id)[:80]
                 await asyncio.to_thread(
-                    AgentSessionStore.set_reaction_target, owner_id, target_id, display_name,
+                    AgentSessionStore.set_reaction_target, owner_id, target_id, display_name, account_id,
                 )
                 self.secretary.agent_reaction_preferences_changed_handler()
             else:
@@ -244,31 +265,27 @@ class SecretaryMiniAppService:
         return self._no_store({"ok": True})
 
     async def reaction_candidates(self, request: web.Request) -> web.Response:
-        self._authenticate(request)
-        candidates = await self.secretary.agent_reaction_candidates_handler(0)
+        owner_id = self._authenticate(request)
+        try:
+            account_id = await asyncio.to_thread(
+                AgentSessionStore.validate_profile_account, owner_id, int(request.query["account_id"]),
+            ) if request.query.get("account_id") else await asyncio.to_thread(AgentSessionStore.profile_account_id, owner_id)
+        except (ValueError, TypeError):
+            raise web.HTTPBadRequest(text="Выбранный Telegram-аккаунт недоступен.")
+        candidates = await self.agent.recent_reaction_candidates(owner_id, 10, 0, account_id)
         return self._no_store({"users": candidates[:10]})
 
-    async def set_account_assignment(self, request: web.Request) -> web.Response:
+    async def select_account_profile(self, request: web.Request) -> web.Response:
         owner_id = self._authenticate(request)
         body = await self._json_body(request)
-        feature = str(body.get("feature") or "")
-        if feature not in ACCOUNT_FEATURE_LABELS:
-            raise web.HTTPBadRequest(text="Выбери функцию из списка.")
         try:
-            account_id = int(body.get("telegram_user_id"))
-            account = next((row for row in await asyncio.to_thread(
-                AgentSessionStore.list_telegram_accounts, owner_id,
-            ) if int(row["telegram_user_id"]) == account_id and bool(row.get("enabled", 1))), None)
-            if account is None:
-                raise ValueError("Аккаунт не найден или выключен.")
-            valid, reason = await self.agent.validate_account_feature_access(account_id, feature)
-            if not valid:
-                raise ValueError(reason)
-            await asyncio.to_thread(AgentSessionStore.set_account_feature, owner_id, feature, account_id)
-            self.agent.wake_monitor_for_config_change()
-        except Exception as exc:
-            raise web.HTTPBadRequest(text=str(exc)[:300])
-        return self._no_store({"ok": True})
+            account_id = await asyncio.to_thread(
+                AgentSessionStore.set_active_profile_account, owner_id, int(body.get("telegram_user_id")),
+            )
+        except (TypeError, ValueError) as exc:
+            raise web.HTTPBadRequest(text=str(exc)[:200])
+        self.agent.wake_monitor_for_config_change()
+        return self._no_store({"ok": True, "selected_account_id": account_id})
 
     async def set_agent_control(self, request: web.Request) -> web.Response:
         self._authenticate(request)

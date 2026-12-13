@@ -414,6 +414,51 @@ def init_db():
         PRIMARY KEY(owner_user_id, chat_id)
     );
 
+    CREATE TABLE IF NOT EXISTS agent_account_groups (
+        owner_user_id INTEGER NOT NULL,
+        account_user_id INTEGER NOT NULL,
+        peer_id INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        monitor_enabled INTEGER NOT NULL DEFAULT 0,
+        auto_analysis INTEGER NOT NULL DEFAULT 0,
+        auto_archive INTEGER NOT NULL DEFAULT 0,
+        archive_mode TEXT NOT NULL DEFAULT 'none',
+        auto_reactions INTEGER NOT NULL DEFAULT 0,
+        auto_memory INTEGER NOT NULL DEFAULT 0,
+        backfill_days INTEGER NOT NULL DEFAULT 7,
+        last_seen_message_id INTEGER NOT NULL DEFAULT 0,
+        last_processed_message_id INTEGER NOT NULL DEFAULT 0,
+        updated_at REAL NOT NULL,
+        PRIMARY KEY(owner_user_id, account_user_id, peer_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_account_settings (
+        owner_user_id INTEGER NOT NULL,
+        account_user_id INTEGER NOT NULL,
+        key TEXT NOT NULL,
+        value TEXT NOT NULL,
+        updated_at REAL NOT NULL,
+        PRIMARY KEY(owner_user_id, account_user_id, key)
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_account_inbox (
+        account_user_id INTEGER NOT NULL,
+        peer_id INTEGER NOT NULL,
+        message_id INTEGER NOT NULL,
+        message_date REAL,
+        sender_id INTEGER,
+        media_type TEXT,
+        status TEXT NOT NULL DEFAULT 'observed',
+        analysis_status TEXT NOT NULL DEFAULT 'idle',
+        analysis_label TEXT,
+        analysis_reason TEXT,
+        received_at REAL NOT NULL,
+        reaction_status TEXT NOT NULL DEFAULT 'off',
+        reaction_next_at REAL,
+        PRIMARY KEY(account_user_id,peer_id,message_id)
+    );
+
     CREATE TABLE IF NOT EXISTS agent_settings (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL,
@@ -573,6 +618,56 @@ def init_db():
     _ensure_column(conn, "agent_groups", "auto_memory INTEGER NOT NULL DEFAULT 0")
     _ensure_column(conn, "agent_inbox", "reaction_status TEXT NOT NULL DEFAULT 'off'")
     _ensure_column(conn, "agent_inbox", "reaction_next_at REAL")
+    migration = conn.execute(
+        "SELECT value FROM agent_settings WHERE key='agent_account_profiles_migrated'"
+    ).fetchone()
+    if not migration:
+        # Preserve the existing single-account configuration as the primary
+        # account's initial profile. This is a one-time additive migration so
+        # startup never rescans the legacy inbox after it has been copied.
+        conn.execute(
+            """INSERT OR IGNORE INTO agent_account_groups
+           (owner_user_id,account_user_id,peer_id,title,enabled,monitor_enabled,auto_analysis,
+            auto_archive,archive_mode,auto_reactions,auto_memory,backfill_days,
+            last_seen_message_id,last_processed_message_id,updated_at)
+           SELECT g.owner_user_id, COALESCE(s.telegram_user_id,g.owner_user_id), g.peer_id,g.title,
+                  g.enabled,g.monitor_enabled,g.auto_analysis,g.auto_archive,g.archive_mode,
+                  g.auto_reactions,g.auto_memory,g.backfill_days,g.last_seen_message_id,
+                  g.last_processed_message_id,g.updated_at
+           FROM agent_groups g
+           LEFT JOIN agent_telegram_sessions s ON s.owner_user_id=g.owner_user_id
+           WHERE EXISTS (SELECT 1 FROM agent_selected_chats c
+                         WHERE c.owner_user_id=g.owner_user_id AND c.chat_id=g.peer_id)""")
+        conn.execute(
+            """INSERT OR IGNORE INTO agent_account_groups
+           (owner_user_id,account_user_id,peer_id,title,enabled,monitor_enabled,updated_at)
+           SELECT c.owner_user_id, COALESCE(s.telegram_user_id,c.owner_user_id), c.chat_id,c.title,1,0,c.selected_at
+           FROM agent_selected_chats c
+           LEFT JOIN agent_telegram_sessions s ON s.owner_user_id=c.owner_user_id""")
+        conn.execute(
+            """INSERT OR IGNORE INTO agent_account_inbox
+           (account_user_id,peer_id,message_id,message_date,sender_id,media_type,status,
+            analysis_status,analysis_label,analysis_reason,received_at,reaction_status,reaction_next_at)
+           SELECT COALESCE(s.telegram_user_id,c.owner_user_id), i.peer_id,i.message_id,
+                  i.message_date,i.sender_id,i.media_type,i.status,i.analysis_status,i.analysis_label,
+                  i.analysis_reason,i.received_at,i.reaction_status,i.reaction_next_at
+           FROM agent_inbox i
+           JOIN agent_selected_chats c ON c.chat_id=i.peer_id
+           LEFT JOIN agent_telegram_sessions s ON s.owner_user_id=c.owner_user_id""")
+        conn.execute(
+            """INSERT OR IGNORE INTO agent_account_settings
+               (owner_user_id,account_user_id,key,value,updated_at)
+               SELECT s.owner_user_id,s.telegram_user_id,a.key,a.value,a.updated_at
+               FROM agent_telegram_sessions s CROSS JOIN agent_settings a
+               WHERE a.key IN ('agent_reaction_target_user_id','agent_reaction_target_name',
+                 'agent_reaction_target_enabled','agent_reaction_owner_enabled',
+                 'agent_reaction_target_emojis','agent_reaction_owner_emojis',
+                 'agent_reaction_target_every','agent_reaction_owner_every')""")
+        conn.execute(
+            "INSERT INTO agent_settings(key,value,updated_at) VALUES('agent_account_profiles_migrated','1',?) "
+            "ON CONFLICT(key) DO UPDATE SET value='1',updated_at=excluded.updated_at",
+            (time.time(),),
+        )
     # The monitor polls these queues every few seconds. Without status-leading
     # indexes, each poll scans the entire inbox table and quickly exhausts
     # Turso's rows-read quota even when there is no queued work.
@@ -591,6 +686,22 @@ def init_db():
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_agent_inbox_sender_recent "
         "ON agent_inbox(sender_id, received_at DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agent_account_inbox_analysis_queue "
+        "ON agent_account_inbox(account_user_id,analysis_status,received_at)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agent_account_inbox_reaction_queue "
+        "ON agent_account_inbox(account_user_id,reaction_status,reaction_next_at,received_at)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agent_account_inbox_peer "
+        "ON agent_account_inbox(account_user_id,peer_id,message_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agent_account_inbox_archive_queue "
+        "ON agent_account_inbox(account_user_id,status,received_at)"
     )
     _ensure_column(conn, "agent_actions", "owner_user_id INTEGER NOT NULL DEFAULT 0")
     _ensure_column(conn, "agent_actions", "payload_json TEXT NOT NULL DEFAULT '{}'")

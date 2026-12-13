@@ -11,31 +11,37 @@ from src.db.database import get_connection
 class AgentDigestStore:
     @staticmethod
     def claim_next(owner_user_id: int, digest_day: str, start_ts: float, end_ts: float,
-                   max_sources: int = 50) -> dict | None:
+                   max_sources: int = 50, account_user_id: int | None = None) -> dict | None:
         now = time.time()
         conn = get_connection()
         try:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """UPDATE agent_digests SET status='queued', updated_at=?
                    WHERE owner_user_id=? AND status='processing' AND updated_at<? AND attempts<3""",
                 (now, int(owner_user_id), now - 900),
             )
+            account_filter = " AND g.account_user_id=?" if account_user_id is not None else ""
+            params = (int(owner_user_id), int(account_user_id)) if account_user_id is not None else (int(owner_user_id),)
             groups = conn.execute(
-                """SELECT g.peer_id FROM agent_groups g
-                   JOIN agent_selected_chats s ON s.owner_user_id=g.owner_user_id AND s.chat_id=g.peer_id
+                """SELECT g.peer_id,g.account_user_id FROM agent_account_groups g
                    WHERE g.owner_user_id=? AND g.enabled=1 AND g.monitor_enabled=1
-                     AND (g.archive_mode='important' OR g.auto_analysis=1)
-                   ORDER BY g.updated_at""",
-                (int(owner_user_id),),
+                     AND (g.archive_mode='important' OR g.auto_analysis=1)""" + account_filter +
+                " ORDER BY g.updated_at",
+                params,
             ).fetchall()
             for group in groups:
                 peer_id = int(group["peer_id"])
+                group_account_id = int(group["account_user_id"])
                 recent = conn.execute(
-                    """SELECT i.message_id FROM agent_inbox i WHERE i.peer_id=?
+                    """SELECT DISTINCT i.message_id FROM agent_account_inbox i
+                       JOIN agent_account_groups g ON g.owner_user_id=? AND g.account_user_id=i.account_user_id AND g.peer_id=i.peer_id
+                       WHERE i.account_user_id=? AND i.peer_id=? AND g.enabled=1 AND g.monitor_enabled=1
                        AND i.analysis_label='DIGEST' AND i.analysis_status='classified'
                        AND i.message_date>=? AND i.message_date<?
                        ORDER BY i.message_date ASC LIMIT ?""",
-                    (peer_id, float(start_ts), float(end_ts), max(1, min(int(max_sources), 30))),
+                    (int(owner_user_id), group_account_id, peer_id, float(start_ts), float(end_ts),
+                     max(1, min(int(max_sources), 30))),
                 ).fetchall()
                 source_ids = [int(row["message_id"]) for row in recent]
                 if not source_ids:
@@ -61,6 +67,7 @@ class AgentDigestStore:
                 )
                 conn.commit()
                 return {"peer_id": peer_id, "digest_day": str(digest_day), "source_message_ids": source_ids,
+                        "account_user_id": group_account_id,
                         "attempts": int(existing["attempts"] or 0) + 1 if existing else 1,
                         "previous_status": previous_status}
             conn.commit()
@@ -108,7 +115,7 @@ class AgentDigestStore:
                     source_ids = []
                 for source_id in source_ids:
                     conn.execute(
-                        "UPDATE agent_inbox SET analysis_status='done' "
+                        "UPDATE agent_account_inbox SET analysis_status='done' "
                         "WHERE peer_id=? AND message_id=? AND analysis_status='classified' AND analysis_label='DIGEST'",
                         (int(peer_id), source_id),
                     )

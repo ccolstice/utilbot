@@ -78,6 +78,8 @@ body{
   transform:scale(.985)}
 .chat-card:hover,.group-card:hover{
   border-color:#c9b8ff44;background:linear-gradient(135deg,#25283b,#1d2230)}
+.account-profile-card.profile-active{border-color:#b99cffaa;background:linear-gradient(135deg,#302b46,#222538);box-shadow:0 0 0 1px #b99cff22,0 8px 26px #0003}
+.profile-context{margin-top:-6px;padding:9px 12px;border:1px solid #b99cff44;border-radius:13px;background:#b99cff0d;color:#ddcffd;font-size:12px}
 .avatar{
   display:grid;place-items:center;flex:0 0 42px;height:42px;border-radius:15px;background:linear-gradient(140deg,#c3adff,#f2b5d1);color:#2d2940;font-weight:800;font-size:16px}
 .avatar.green{

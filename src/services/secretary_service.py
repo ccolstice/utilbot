@@ -794,15 +794,16 @@ class SecretaryService:
         rows = []
         for account in accounts:
             account_id = int(account["telegram_user_id"])
-            primary = account_id == self.owner_id
+            primary = bool(account.get("primary"))
             enabled = bool(account.get("enabled", 1))
             name = account.get("first_name") or account.get("telegram_username") or str(account_id)
-            rows.append([{"text": f"{'⭐' if primary else '🟢' if enabled else '⏸'} {str(name)[:28]} · {account_id}",
+            marker = "✅" if account.get("active") else "⭐" if primary else "🟢" if enabled else "⏸"
+            rows.append([{"text": f"{marker} {str(name)[:28]} · {account_id}",
                           "callback_data": f"agent:account:{account_id}"}])
         rows.append([{"text": "⬅️ Агент", "callback_data": "agent:menu"}])
         await self._render_control_panel(
             chat_id,
-            "👤 Telegram-аккаунты\n\nВыбери аккаунт, чтобы назначить его на функции. Новые аккаунты подключаются через /telethonaccounts в Утилботе.",
+            "👤 Telegram-аккаунты\n\nВыбери аккаунт, чтобы открыть его отдельный профиль. Новые аккаунты подключаются через /telethonaccounts в Утилботе.",
             rows, message_id,
         )
 
@@ -812,25 +813,30 @@ class SecretaryService:
         if not account:
             await self._agent_accounts(chat_id, message_id)
             return
-        primary = account_id == self.owner_id
+        primary = bool(account.get("primary"))
         if not primary and not bool(account.get("enabled", 1)):
             await self._render_control_panel(chat_id, "Этот аккаунт выключен. Включи его через /telethonaccounts в Утилботе.",
                 [[{"text": "⬅️ К аккаунтам", "callback_data": "agent:accounts"}]], message_id)
             return
-        assignments = await asyncio.to_thread(AgentSessionStore.account_feature_assignments, self.owner_id)
-        labels = {"monitor":"Мониторинг групп", "reactions":"Реакции", "archive":"Архив и загрузка истории",
-                  "analysis":"Чтение и AI-анализ", "replies":"Отправка ответов", "memory":"Память"}
-        rows = []
-        for feature, label in labels.items():
-            assigned = assignments.get(feature, self.owner_id)
-            selected = assigned == account_id
-            marker = "✅ " if selected else ("↪️ " if assigned != self.owner_id else "▫️ ")
-            rows.append([{"text": f"{marker}{label}",
-                          "callback_data": f"agent:account_set:{feature}:{account_id}"}])
-        rows.append([{"text": "⬅️ К аккаунтам", "callback_data": "agent:accounts"}])
+        account_id = await asyncio.to_thread(
+            AgentSessionStore.set_active_profile_account, self.owner_id, account_id,
+        )
+        if self.agent_account_feature_changed_handler:
+            self.agent_account_feature_changed_handler()
+        groups = await asyncio.to_thread(AgentSessionStore.selected_group_settings, self.owner_id, account_id)
+        monitored = sum(1 for group in groups if group["monitor_enabled"])
+        rows = [
+            [{"text": f"👥 Группы профиля · {len(groups)}", "callback_data": "agent:groups"}],
+            [{"text": "💞 Реакции профиля", "callback_data": "agent:reactions"}],
+            [{"text": "📚 Архив и автопамять", "callback_data": "agent:archive"}],
+            [{"text": "⬅️ К аккаунтам", "callback_data": "agent:accounts"}],
+        ]
         name = account.get("first_name") or account.get("telegram_username") or str(account_id)
         await self._render_control_panel(chat_id,
-            f"👤 {name} · {account_id}\n\nНажми функцию, чтобы назначить или вернуть её на основной аккаунт. Проверю доступ этого аккаунта ко всем выбранным группам и архиву перед назначением.",
+            f"👤 Профиль выбран: {name} · {account_id}\n\n"
+            f"В нём {len(groups)} групп, мониторинг включён в {monitored}. "
+            "Теперь кнопки «Группы», «Реакции» и «Архив» настраивают именно этот аккаунт. "
+            "Профили других аккаунтов хранятся отдельно.",
             rows, message_id)
 
     async def _agent_question_group_picker(self, chat_id: int, message_id: int | None, page: int = 0):
@@ -891,6 +897,11 @@ class SecretaryService:
     async def _agent_groups_page(self, chat_id: int, message_id: int | None, page: int = 0):
         """Compact, paginated group picker. Per-group switches live on a detail screen."""
         groups = await self.agent_groups_handler() if self.agent_groups_handler else []
+        accounts = await asyncio.to_thread(AgentSessionStore.list_telegram_accounts, self.owner_id)
+        current_account = next((row for row in accounts if row.get("active")), None)
+        account_id = int(current_account["telegram_user_id"]) if current_account else self.owner_id
+        account_name = (current_account.get("first_name") or current_account.get("telegram_username")
+                        or str(account_id)) if current_account else str(account_id)
         page_size = 10
         page_count = max(1, (len(groups) + page_size - 1) // page_size)
         page = max(0, min(int(page), page_count - 1))
@@ -908,8 +919,10 @@ class SecretaryService:
             navigation.append({"text": "➡️", "callback_data": f"agent:groups_page:{page + 1}"})
         if navigation:
             rows.append(navigation)
+        rows.append([{"text": "👤 Сменить аккаунт", "callback_data": "agent:accounts"}])
         rows.append([{"text": "⬅️ Агент", "callback_data": "agent:menu"}])
-        body = (f"Группы · страница {page + 1}/{page_count}\n"
+        body = (f"Профиль: {account_name} · {account_id}\n"
+                f"Группы · страница {page + 1}/{page_count}\n"
                 "Нажми название, чтобы добавить или убрать группу. ⚙️ открывает её режимы.\n"
                 "Мониторинг, архивирование, ответы и реакции настраиваются отдельно.")
         await self._render_control_panel(chat_id, body, rows, message_id)
@@ -1008,7 +1021,7 @@ class SecretaryService:
             f"Эмодзи: {' '.join(target_emojis)} · только сообщения выбранного пользователя; частота — каждое {target_every}-е сообщение.\n\n"
             f"На твои сообщения: {'вкл' if owner_on else 'выкл'}\n"
             f"Эмодзи: {' '.join(owner_emojis)} · случайный выбор; частота — каждое {owner_every}-е твоё сообщение.\n\n"
-            "Число сообщений для частоты считается отдельно в каждой группе. Telegram принимает только реакции, разрешённые настройками группы; приватный архив исключён.\n"
+            "Число сообщений для частоты считается отдельно в каждой группе; приватный архив исключён.\n"
             f"{policy_note}"
         )
         rows = [
@@ -1699,17 +1712,7 @@ class SecretaryService:
                     elif action == "account" and len(parts) == 3:
                         await self._agent_account_detail(chat_id, message_id, int(parts[2]))
                     elif action == "account_set" and len(parts) == 4:
-                        feature, account_id = parts[2], int(parts[3])
-                        if feature not in {"monitor", "reactions", "archive", "analysis", "replies", "memory"}:
-                            raise ValueError("Неизвестная функция аккаунта.")
-                        if not self.agent_account_feature_validate_handler:
-                            raise RuntimeError("Проверка доступа Telegram-аккаунта сейчас недоступна.")
-                        valid, reason = await self.agent_account_feature_validate_handler(account_id, feature)
-                        if not valid:
-                            raise ValueError(reason)
-                        await asyncio.to_thread(AgentSessionStore.set_account_feature, self.owner_id, feature, account_id)
-                        if self.agent_account_feature_changed_handler:
-                            self.agent_account_feature_changed_handler()
+                        account_id = int(parts[3])
                         await self._agent_account_detail(chat_id, message_id, account_id)
                     else:
                         await self._agent_accounts(chat_id, message_id)
@@ -1900,7 +1903,8 @@ class SecretaryService:
                 await self._agent_menu(chat_id, message_id)
             elif action == "reaction_emojis_reset" and len(parts) == 3 and parts[2] in {"target", "owner"}:
                 self.agent_waiting_for_reaction_emoji = None
-                await asyncio.to_thread(AgentSessionStore.set_reaction_emoji_pool, parts[2], None)
+                await asyncio.to_thread(AgentSessionStore.set_reaction_emoji_pool, parts[2], None,
+                                        self.owner_id, None)
                 await self._agent_reactions(chat_id, message_id)
             elif action == "groups" and self.agent_groups_handler:
                 try:
@@ -2644,7 +2648,8 @@ class SecretaryService:
             feature = self.agent_waiting_for_reaction_emoji
             try:
                 emojis = None if text.strip().casefold() == "сброс" else parse_reaction_emoji_list(text)
-                await asyncio.to_thread(AgentSessionStore.set_reaction_emoji_pool, feature, emojis)
+                await asyncio.to_thread(AgentSessionStore.set_reaction_emoji_pool, feature, emojis,
+                                        self.owner_id, None)
             except ValueError as exc:
                 await self._api("sendMessage", {
                     "chat_id": chat_id,
