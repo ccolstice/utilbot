@@ -220,6 +220,8 @@ to{
 .quick-prompts{display:flex;flex-wrap:wrap;gap:6px;margin:9px 0}
 .quick-prompts button{padding:7px 9px;border:1px solid var(--line);border-radius:999px;background:#ffffff08;color:#d7d2e8;font-size:10px;cursor:pointer}
 .submit-button{width:100%;margin-top:8px;padding:11px;border:1px solid #d5c1ff44;border-radius:12px;background:linear-gradient(120deg,#b9a2ff,#f1b3d2);color:#241f34;font-size:12px;font-weight:800;cursor:pointer}
+.add-group-button{margin:0 0 10px}
+.remove-group-button{margin-top:12px;border-color:#ff8c9a55;color:#ffb6c0}
 .task-list-heading{margin-top:21px}
 .task-list-heading h3{margin:4px 0 0;font-size:15px}
 .task-card{padding:13px;border:1px solid var(--line);border-radius:16px;background:linear-gradient(135deg,#1d2231,#191d29);animation:rise .3s both}

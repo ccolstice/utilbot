@@ -40,6 +40,7 @@ class SecretaryMiniAppService:
         app.router.add_get("/secretary/", self.serve_index)
         app.router.add_static("/secretary/", str(SECRETARY_MINI_APP_DIR), show_index=False)
         app.router.add_get("/api/secretary/state", self.get_state)
+        app.router.add_get("/api/secretary/group-candidates", self.group_candidates)
         app.router.add_get("/api/secretary/reaction-candidates", self.reaction_candidates)
         app.router.add_post("/api/secretary/business/{chat_id:\\d+}", self.set_business_mode)
         app.router.add_post("/api/secretary/groups/{chat_id:\\d+}", self.set_group_feature)
@@ -152,10 +153,20 @@ class SecretaryMiniAppService:
             raise web.HTTPBadRequest(text="Некорректная группа.")
         rows = await __import__("asyncio").to_thread(AgentSessionStore.selected_group_settings, owner_id)
         group = next((item for item in rows if item["chat_id"] == chat_id), None)
-        if not group:
-            raise web.HTTPForbidden(text="Группа не выбрана в Secretary Agent.")
         action, value = body.get("action"), body.get("value")
         try:
+            if action == "selected" and isinstance(value, bool):
+                candidates = await self.secretary.agent_groups_handler()
+                candidate = next((item for item in candidates if int(item[0]) == chat_id), None)
+                if candidate is None:
+                    raise ValueError("Группа больше не найдена в недавних диалогах Telegram.")
+                currently_selected = bool(candidate[2])
+                if currently_selected != value:
+                    await self.secretary.agent_group_toggle_handler(chat_id)
+                self.agent.wake_monitor_for_config_change()
+                return self._no_store({"ok": True, "selected": value})
+            if not group:
+                raise web.HTTPForbidden(text="Группа не выбрана в Secretary Agent.")
             if action == "monitor" and isinstance(value, bool):
                 if bool(group["monitor_enabled"]) != value:
                     result = await self.secretary.agent_monitor_toggle_handler(chat_id)
@@ -174,6 +185,20 @@ class SecretaryMiniAppService:
         except Exception as exc:
             raise web.HTTPBadRequest(text=str(exc)[:300])
         return self._no_store({"ok": True})
+
+    async def group_candidates(self, request: web.Request) -> web.Response:
+        self._authenticate(request)
+        if not self.secretary.agent_groups_handler:
+            raise web.HTTPServiceUnavailable(text="Список Telegram-групп пока недоступен.")
+        try:
+            groups = await self.secretary.agent_groups_handler()
+        except Exception as exc:
+            raise web.HTTPBadGateway(text=f"Не удалось загрузить список диалогов Telegram ({type(exc).__name__}).")
+        return self._no_store({"groups": [
+            {"chat_id": int(chat_id), "title": str(title or "Группа")[:200],
+             "selected": bool(selected), "monitor_enabled": bool(monitoring)}
+            for chat_id, title, selected, monitoring in groups
+        ]})
 
     async def set_reactions(self, request: web.Request) -> web.Response:
         owner_id = self._authenticate(request)

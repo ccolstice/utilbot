@@ -37,7 +37,7 @@
       ? `<span class="status-icon">✦</span><span><strong>${state.agent.emergency_stop ? "Агент остановлен" : state.agent.analysis_enabled ? "Агент готов" : "Агент на связи"}</strong><br>${state.agent.emergency_stop ? "Сработала аварийная остановка." : state.agent.archive_configured ? "Архив подключён." : "Архив не подключён — режимы сохранения и автопамять недоступны."} ${state.agent.analysis_enabled ? "Анализ включён в конфигурации." : "Автоанализ отключён в настройках Render."}</span>`
       : '<span class="status-icon">◌</span><span><strong>Агент пока выключен</strong><br>Проверь TELETHON_READONLY_POC_ENABLED и секретарь-агента в переменных Render.</span>';
     const list = $("group-list");
-    if (!state.groups.length) { list.innerHTML = '<div class="empty-card">Выбранных групп пока нет. Добавь группу через Telegram-бота секретаря в разделе «Группы», затем она появится здесь.</div>'; }
+    if (!state.groups.length) { list.innerHTML = '<div class="empty-card">Выбери группу кнопкой выше. После этого здесь появятся её функции.</div>'; }
     else list.innerHTML = state.groups.map((group, i) => {
       const active = group.monitor_enabled;
       const features = [group.archive_mode !== "none" ? "Архив" : "", group.auto_analysis ? "Анализ" : "", group.auto_memory ? "Автопамять" : ""].filter(Boolean);
@@ -50,13 +50,13 @@
     const ownerEmojis = (prefs.owner_emojis || []).join(" "), targetEmojis = (prefs.target_emojis || []).join(" ");
     const targetLabel = prefs.target_name || (prefs.target_user_id ? `ID ${prefs.target_user_id}` : "человек не выбран");
     $("reaction-controls").innerHTML = `
-      ${reactionRow("owner", "Мои сообщения", ownerEmojis, prefs.owner_enabled, prefs.owner_every || 1, locked)}
-      ${reactionRow("target", `Сообщения выбранного человека · ${targetLabel}`, targetEmojis, prefs.target_enabled, prefs.target_every || 1, locked, !prefs.target_user_id)}
+      ${reactionRow("owner", "Мои сообщения", ownerEmojis, (prefs.owner_emojis||[]).length, prefs.owner_enabled, prefs.owner_every || 1, locked)}
+      ${reactionRow("target", `Сообщения выбранного человека · ${targetLabel}`, targetEmojis, (prefs.target_emojis||[]).length, prefs.target_enabled, prefs.target_every || 1, locked, !prefs.target_user_id)}
       <div class="reaction-person-action"><button class="small-action" data-pick-user="1" type="button" ${ready ? "" : "disabled"}>Выбрать человека</button></div>
       ${locked ? '<p class="section-description">Реакции недоступны: проверь настройки агента и флаг AGENT_ALLOW_REACTIONS в Render.</p>' : ""}`;
   }
-  function reactionRow(feature, title, emojis, enabled, every, locked, needsTarget=false) {
-    return `<div class="reaction-setting"><div class="toggle-row"><span class="toggle-info"><strong>${esc(title)}</strong><small class="emoji-summary">${esc(emojis || "стандартный набор")}</small></span><button class="small-action" data-emojis="${feature}" type="button">Эмодзи</button><button class="switch ${enabled ? "on" : ""}" data-reaction="${feature}" aria-label="Включить реакции" ${locked&&!enabled || needsTarget&&!enabled ? "disabled" : ""}></button></div><label class="frequency-row">Частота <select class="select-control frequency-select" data-frequency="${feature}" aria-label="Частота реакций"><option value="1" ${every===1?"selected":""}>На каждое сообщение</option><option value="2" ${every===2?"selected":""}>Каждое 2-е</option><option value="3" ${every===3?"selected":""}>Каждое 3-е</option><option value="5" ${every===5?"selected":""}>Каждое 5-е</option><option value="10" ${every===10?"selected":""}>Каждое 10-е</option><option value="20" ${every===20?"selected":""}>Каждое 20-е</option></select></label><small class="frequency-help">Счёт сообщений отдельный в каждой группе.</small></div>`;
+  function reactionRow(feature, title, emojis, emojiCount, enabled, every, locked, needsTarget=false) {
+    return `<div class="reaction-setting"><div class="toggle-row"><span class="toggle-info"><strong>${esc(title)}</strong><small class="emoji-summary">${esc(emojis || "стандартный набор")} · ${emojiCount} шт.</small></span><button class="small-action" data-emojis="${feature}" type="button">Эмодзи</button><button class="switch ${enabled ? "on" : ""}" data-reaction="${feature}" aria-label="Включить реакции" ${locked&&!enabled || needsTarget&&!enabled ? "disabled" : ""}></button></div><label class="frequency-row">Частота <select class="select-control frequency-select" data-frequency="${feature}" aria-label="Частота реакций"><option value="1" ${every===1?"selected":""}>На каждое сообщение</option><option value="2" ${every===2?"selected":""}>Каждое 2-е</option><option value="3" ${every===3?"selected":""}>Каждое 3-е</option><option value="5" ${every===5?"selected":""}>Каждое 5-е</option><option value="10" ${every===10?"selected":""}>Каждое 10-е</option><option value="20" ${every===20?"selected":""}>Каждое 20-е</option></select></label><small class="frequency-help">Счёт сообщений отдельный в каждой группе.</small></div>`;
   }
   function renderAccounts() {
     $("accounts-count").textContent = `${state.accounts.filter(a=>a.enabled).length}/${state.accounts.length}`;
@@ -97,8 +97,18 @@
         <div class="feature-row"><span class="feature-icon">▤</span><span class="toggle-info"><strong>Сохранение в архив</strong><small>${group.archive_mode==="all"?"Все сообщения":group.archive_mode==="important"?"Только важное":"Выключено"}${archiveDisabled&&group.archive_mode==="none"?" · сначала подключи архив":""}</small></span><select class="select-control" data-feature="archive_mode"><option value="none" ${group.archive_mode==="none"?"selected":""}>Выключено</option><option value="important" ${group.archive_mode==="important"?"selected":""} ${archiveDisabled||dependentsDisabled?"disabled":""}>Только важное</option><option value="all" ${group.archive_mode==="all"?"selected":""} ${archiveDisabled||dependentsDisabled?"disabled":""}>Всё</option></select></div>
         ${toggleMarkup("analysis","Автоанализ","Разбирает сообщения, чтобы выделять важное.",group.auto_analysis,"✧",(!state.agent.analysis_enabled||dependentsDisabled)&&!group.auto_analysis)}
         ${toggleMarkup("memory","Автопамять","Сохраняет найденные факты в подключённый архив.",group.auto_memory,"▣",(archiveDisabled||dependentsDisabled)&&!group.auto_memory)}
-      </div>`;
+      </div><button class="small-action remove-group-button" data-remove-group="${group.chat_id}" type="button">Убрать группу из агента</button>`;
     dialog.dataset.groupIndex=String(index); dialog.dataset.businessIndex=""; dialog.showModal();
+  }
+  async function showGroupCandidates() {
+    const dialog=$("chat-dialog"), content=$("dialog-content");
+    content.innerHTML='<div class="loading-card">Загружаю недавние Telegram-группы…</div>';
+    dialog.dataset.groupIndex=""; dialog.dataset.businessIndex=""; dialog.showModal();
+    try {
+      const {groups=[]}=await api("/api/secretary/group-candidates");
+      const available=groups.filter(g=>!g.selected);
+      content.innerHTML=`<div class="sheet-title"><span class="avatar green">＋</span><h2>Добавить группу</h2><p>Выбери группу из недавних диалогов основного Telegram-аккаунта. Мониторинг после добавления останется выключен.</p></div><div class="setting-group">${available.length?available.map(g=>`<button class="mode-choice" data-candidate-group="${g.chat_id}" data-candidate-title="${esc(g.title)}" type="button"><span><strong>${esc(g.title)}</strong><small>Пока не добавлена</small></span><span class="choice-check">＋</span></button>`).join(""):'<div class="empty-card">Новых групп не нашлось. Напиши что-нибудь в нужной группе от подключённого аккаунта, затем обнови список.</div>'}</div>`;
+    } catch(error) { content.innerHTML=`<div class="empty-card">${esc(error.message)}</div>`; }
   }
   async function refresh() {
     $("notice").hidden=true;
@@ -110,7 +120,10 @@
   $("refresh").addEventListener("click",refresh);
   $("business-list").addEventListener("click",event=>{const card=event.target.closest("[data-business]");if(card)openBusiness(Number(card.dataset.business));});
   $("group-list").addEventListener("click",event=>{const card=event.target.closest("[data-group]");if(card)openGroup(Number(card.dataset.group));});
+  $("add-group").addEventListener("click",showGroupCandidates);
   $("chat-dialog").addEventListener("click",event=>{if(event.target===event.currentTarget)event.currentTarget.close();const dialog=event.currentTarget;const mode=event.target.closest("[data-mode]");if(mode){const index=Number(dialog.dataset.businessIndex),chat=state.business[index];withUpdate(mode,async()=>{await api(`/api/secretary/business/${chat.chat_id}`,{connection_id:chat.connection_id,mode:mode.dataset.mode==="off"?null:mode.dataset.mode});dialog.close();});}
+    const candidate=event.target.closest("[data-candidate-group]");if(candidate){const id=Number(candidate.dataset.candidateGroup),title=candidate.dataset.candidateTitle;withUpdate(candidate,async()=>{await api(`/api/secretary/groups/${id}`,{action:"selected",value:true});dialog.close();});return;}
+    const remove=event.target.closest("[data-remove-group]");if(remove){if(!window.confirm("Убрать группу из агента? Мониторинг и её настройки агента выключатся."))return;const id=Number(remove.dataset.removeGroup);withUpdate(remove,async()=>{await api(`/api/secretary/groups/${id}`,{action:"selected",value:false});dialog.close();});return;}
     const control=event.target.closest("[data-feature]");if(control&&control.dataset.feature!=="archive_mode"){const group=state.groups[Number(event.currentTarget.dataset.groupIndex)],key=control.dataset.feature;withUpdate(control,()=>api(`/api/secretary/groups/${group.chat_id}`,{action:key,value:!group[`${key==="monitor"?"monitor_enabled":key==="analysis"?"auto_analysis":"auto_memory"}`]}));}
   });
   $("chat-dialog").addEventListener("change",event=>{const control=event.target.closest('[data-feature="archive_mode"]');if(!control)return;const group=state.groups[Number(event.currentTarget.dataset.groupIndex)];withUpdate(control,()=>api(`/api/secretary/groups/${group.chat_id}`,{action:"archive_mode",value:control.value}));});
