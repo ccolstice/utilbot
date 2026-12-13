@@ -389,6 +389,20 @@ class AgentSessionStore:
             conn.close()
 
     @staticmethod
+    def account_feature_assignments(owner_user_id: int) -> dict[str, int]:
+        """Return all account assignments in one read for the Secretary controls."""
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT feature, telegram_user_id FROM agent_account_features WHERE owner_user_id=?",
+                (int(owner_user_id),),
+            ).fetchall()
+            assignments = {str(row["feature"]): int(row["telegram_user_id"]) for row in rows}
+            return {feature: assignments.get(feature, int(owner_user_id)) for feature in AGENT_ACCOUNT_FEATURES}
+        finally:
+            conn.close()
+
+    @staticmethod
     def set_account_feature(owner_user_id: int, feature: str, telegram_user_id: int) -> None:
         if feature not in AGENT_ACCOUNT_FEATURES:
             raise ValueError("Unknown Secretary Agent account feature.")
@@ -652,16 +666,22 @@ class AgentSessionStore:
         conn = get_connection()
         try:
             rows = conn.execute(
-                "SELECT key, value FROM agent_settings WHERE key IN (?, ?, ?, ?, ?, ?)",
+                "SELECT key, value FROM agent_settings WHERE key IN (?, ?, ?, ?, ?, ?, ?, ?)",
                 ("agent_reaction_target_user_id", "agent_reaction_target_name",
                  "agent_reaction_target_enabled", "agent_reaction_owner_enabled",
-                 "agent_reaction_target_emojis", "agent_reaction_owner_emojis"),
+                 "agent_reaction_target_emojis", "agent_reaction_owner_emojis",
+                 "agent_reaction_target_every", "agent_reaction_owner_every"),
             ).fetchall()
             values = {str(row["key"]): str(row["value"]) for row in rows}
             try:
                 target_id = int(values.get("agent_reaction_target_user_id", ""))
             except ValueError:
                 target_id = None
+            def read_frequency(feature: str) -> int:
+                try:
+                    return max(1, min(20, int(values.get(f"agent_reaction_{feature}_every", "1") or 1)))
+                except (TypeError, ValueError):
+                    return 1
             if target_id == int(owner_user_id):
                 target_id = None
             return {
@@ -671,6 +691,8 @@ class AgentSessionStore:
                 "owner_enabled": values.get("agent_reaction_owner_enabled") == "1",
                 "target_emojis": tuple(values.get("agent_reaction_target_emojis", "").splitlines()) or DEFAULT_TARGET_REACTIONS,
                 "owner_emojis": tuple(values.get("agent_reaction_owner_emojis", "").splitlines()) or DEFAULT_OWNER_REACTIONS,
+                "target_every": read_frequency("target"),
+                "owner_every": read_frequency("owner"),
             }
         finally:
             conn.close()
@@ -692,6 +714,24 @@ class AgentSessionStore:
                 """INSERT INTO agent_settings(key, value, updated_at) VALUES (?, ?, ?)
                    ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
                 (setting, value, time.time()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def set_reaction_frequency(owner_user_id: int, feature: str, every: int) -> None:
+        if feature not in {"owner", "target"}:
+            raise ValueError("Invalid reaction feature.")
+        if isinstance(every, bool) or not 1 <= int(every) <= 20:
+            raise ValueError("Частота должна быть от 1 до 20 сообщений.")
+        key = f"agent_reaction_{feature}_every"
+        conn = get_connection()
+        try:
+            conn.execute(
+                "INSERT INTO agent_settings(key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                (key, str(int(every)), time.time()),
             )
             conn.commit()
         finally:
@@ -1089,8 +1129,9 @@ class AgentSessionStore:
                 (now - 600,),
             )
             settings = conn.execute(
-                "SELECT key, value FROM agent_settings WHERE key IN (?, ?, ?)",
-                ("agent_reaction_target_user_id", "agent_reaction_target_enabled", "agent_reaction_owner_enabled"),
+                "SELECT key, value FROM agent_settings WHERE key IN (?, ?, ?, ?, ?)",
+                ("agent_reaction_target_user_id", "agent_reaction_target_enabled", "agent_reaction_owner_enabled",
+                 "agent_reaction_target_every", "agent_reaction_owner_every"),
             ).fetchall()
             prefs = {str(row["key"]): str(row["value"]) for row in settings}
             try:
@@ -1099,25 +1140,38 @@ class AgentSessionStore:
                 target_user_id = None
             owner_enabled = prefs.get("agent_reaction_owner_enabled") == "1"
             target_enabled = prefs.get("agent_reaction_target_enabled") == "1" and target_user_id is not None
+            try:
+                owner_every = max(1, min(20, int(prefs.get("agent_reaction_owner_every", "1") or 1)))
+            except (TypeError, ValueError):
+                owner_every = 1
+            try:
+                target_every = max(1, min(20, int(prefs.get("agent_reaction_target_every", "1") or 1)))
+            except (TypeError, ValueError):
+                target_every = 1
             if not owner_enabled and not target_enabled:
                 conn.commit()
                 return []
             rows = conn.execute(
-                """SELECT i.peer_id, i.message_id, i.sender_id FROM agent_inbox i
-                   WHERE i.reaction_status='queued' AND (i.reaction_next_at IS NULL OR i.reaction_next_at<=?)
-                   ORDER BY i.received_at LIMIT ?""",
-                (now, max(1, min(int(limit) * 5, 250))),
+                """WITH numbered AS (
+                       SELECT i.peer_id, i.message_id, i.sender_id, i.reaction_status, i.reaction_next_at, i.received_at,
+                              ROW_NUMBER() OVER (PARTITION BY i.peer_id, i.sender_id ORDER BY i.message_id) AS sender_ordinal
+                       FROM agent_inbox i
+                       WHERE i.sender_id=? OR i.sender_id=?
+                   )
+                   SELECT peer_id, message_id, sender_id, sender_ordinal, received_at FROM numbered
+                   WHERE reaction_status='queued' AND (reaction_next_at IS NULL OR reaction_next_at<=?)
+                   ORDER BY received_at, message_id LIMIT ?""",
+                (int(owner_user_id), int(target_user_id or -1), now, max(1, min(int(limit) * 50, 500))),
             ).fetchall()
             result = []
+            disable_keys: list[tuple[int, int]] = []
             for row in rows:
                 sender_id = int(row["sender_id"]) if row["sender_id"] is not None else None
-                if not ((owner_enabled and sender_id == int(owner_user_id))
-                        or (target_enabled and sender_id == target_user_id)):
-                    conn.execute(
-                        "UPDATE agent_inbox SET reaction_status='off', reaction_next_at=NULL "
-                        "WHERE peer_id=? AND message_id=? AND reaction_status='queued'",
-                        (int(row["peer_id"]), int(row["message_id"])),
-                    )
+                is_owner = owner_enabled and sender_id == int(owner_user_id)
+                is_target = target_enabled and sender_id == target_user_id
+                every = owner_every if is_owner else target_every
+                if not (is_owner or is_target) or int(row["sender_ordinal"]) % every != 0:
+                    disable_keys.append((int(row["peer_id"]), int(row["message_id"])))
                     continue
                 key = (int(row["peer_id"]), int(row["message_id"]))
                 cur = conn.execute(
@@ -1128,6 +1182,14 @@ class AgentSessionStore:
                     result.append((key[0], key[1], sender_id))
                 if len(result) >= max(1, int(limit)):
                     break
+            for offset in range(0, len(disable_keys), 400):
+                batch = disable_keys[offset:offset + 400]
+                predicates = " OR ".join(["(peer_id=? AND message_id=?)"] * len(batch))
+                conn.execute(
+                    "UPDATE agent_inbox SET reaction_status='off', reaction_next_at=NULL "
+                    f"WHERE reaction_status='queued' AND ({predicates})",
+                    [value for key in batch for value in key],
+                )
             conn.commit()
             return result
         finally:

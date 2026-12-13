@@ -14,11 +14,16 @@ from src.config import Settings
 from src.services.agent.archive_store import AgentArchiveStore
 from src.services.agent.reaction_emoji import parse_reaction_emoji_list
 from src.services.agent.session_store import AgentSessionStore
+from src.services.agent.task_store import AgentTaskStore
 
 SECRETARY_MINI_APP_DIR = Path(__file__).resolve().parents[2] / "secretary_miniapp"
 BUSINESS_MODES = {
     None: "Выключен", "bydlo": "Быдло", "troll": "Тролль",
     "office": "Офис", "reshala": "Решала",
+}
+ACCOUNT_FEATURE_LABELS = {
+    "monitor": "Мониторинг групп", "reactions": "Реакции", "archive": "Архив и загрузка истории",
+    "analysis": "Чтение и AI-анализ", "replies": "Отправка ответов", "memory": "Память",
 }
 
 
@@ -35,10 +40,16 @@ class SecretaryMiniAppService:
         app.router.add_get("/secretary/", self.serve_index)
         app.router.add_static("/secretary/", str(SECRETARY_MINI_APP_DIR), show_index=False)
         app.router.add_get("/api/secretary/state", self.get_state)
+        app.router.add_get("/api/secretary/group-candidates", self.group_candidates)
         app.router.add_get("/api/secretary/reaction-candidates", self.reaction_candidates)
         app.router.add_post("/api/secretary/business/{chat_id:\\d+}", self.set_business_mode)
         app.router.add_post("/api/secretary/groups/{chat_id:\\d+}", self.set_group_feature)
         app.router.add_post("/api/secretary/reactions", self.set_reactions)
+        app.router.add_post("/api/secretary/accounts/assignment", self.set_account_assignment)
+        app.router.add_post("/api/secretary/agent-control", self.set_agent_control)
+        app.router.add_get("/api/secretary/tasks", self.list_tasks)
+        app.router.add_post("/api/secretary/tasks", self.create_task)
+        app.router.add_post("/api/secretary/tasks/{task_id:[a-f0-9]+}/{action:cancel|retry}", self.update_task)
 
     async def redirect_to_app(self, _: web.Request) -> web.Response:
         raise web.HTTPFound("/secretary/")
@@ -84,6 +95,14 @@ class SecretaryMiniAppService:
         groups = await asyncio.to_thread(AgentSessionStore.selected_group_settings, owner_id)
         reactions = await asyncio.to_thread(AgentSessionStore.reaction_preferences, owner_id)
         archive = await asyncio.to_thread(AgentArchiveStore.get_config, owner_id)
+        accounts, assignments = await asyncio.gather(
+            asyncio.to_thread(AgentSessionStore.list_telegram_accounts, owner_id),
+            asyncio.to_thread(AgentSessionStore.account_feature_assignments, owner_id),
+        )
+        digest_enabled, request_budget_enabled = await asyncio.gather(
+            asyncio.to_thread(AgentSessionStore.scheduled_summaries_enabled),
+            asyncio.to_thread(AgentSessionStore.request_budget_enabled),
+        )
         return self._no_store({
             "business_chats": [
                 {"chat_id": int(row["chat_id"]), "connection_id": row["business_connection_id"],
@@ -94,9 +113,18 @@ class SecretaryMiniAppService:
             "groups": groups,
             "reactions": {key: (list(value) if isinstance(value, tuple) else value)
                           for key, value in reactions.items()},
+            "accounts": [{"telegram_user_id": int(row["telegram_user_id"]),
+                          "username": row.get("telegram_username"),
+                          "name": row.get("first_name") or row.get("telegram_username") or str(row["telegram_user_id"]),
+                          "enabled": bool(row.get("enabled", 1)),
+                          "primary": int(row["telegram_user_id"]) == owner_id}
+                         for row in accounts],
+            "account_assignments": assignments,
             "agent": {"enabled": bool(self.agent.enabled),
                       "analysis_enabled": bool(self.settings.agent_enabled),
                       "emergency_stop": await asyncio.to_thread(AgentSessionStore.emergency_stopped),
+                      "summaries_enabled": digest_enabled,
+                      "request_budget_enabled": request_budget_enabled,
                       "reactions_allowed": bool(self.settings.agent_allow_reactions),
                       "archive_configured": bool(archive)},
         })
@@ -125,10 +153,20 @@ class SecretaryMiniAppService:
             raise web.HTTPBadRequest(text="Некорректная группа.")
         rows = await __import__("asyncio").to_thread(AgentSessionStore.selected_group_settings, owner_id)
         group = next((item for item in rows if item["chat_id"] == chat_id), None)
-        if not group:
-            raise web.HTTPForbidden(text="Группа не выбрана в Secretary Agent.")
         action, value = body.get("action"), body.get("value")
         try:
+            if action == "selected" and isinstance(value, bool):
+                candidates = await self.secretary.agent_groups_handler()
+                candidate = next((item for item in candidates if int(item[0]) == chat_id), None)
+                if candidate is None:
+                    raise ValueError("Группа больше не найдена в недавних диалогах Telegram.")
+                currently_selected = bool(candidate[2])
+                if currently_selected != value:
+                    await self.secretary.agent_group_toggle_handler(chat_id)
+                self.agent.wake_monitor_for_config_change()
+                return self._no_store({"ok": True, "selected": value})
+            if not group:
+                raise web.HTTPForbidden(text="Группа не выбрана в Secretary Agent.")
             if action == "monitor" and isinstance(value, bool):
                 if bool(group["monitor_enabled"]) != value:
                     result = await self.secretary.agent_monitor_toggle_handler(chat_id)
@@ -148,6 +186,20 @@ class SecretaryMiniAppService:
             raise web.HTTPBadRequest(text=str(exc)[:300])
         return self._no_store({"ok": True})
 
+    async def group_candidates(self, request: web.Request) -> web.Response:
+        self._authenticate(request)
+        if not self.secretary.agent_groups_handler:
+            raise web.HTTPServiceUnavailable(text="Список Telegram-групп пока недоступен.")
+        try:
+            groups = await self.secretary.agent_groups_handler()
+        except Exception as exc:
+            raise web.HTTPBadGateway(text=f"Не удалось загрузить список диалогов Telegram ({type(exc).__name__}).")
+        return self._no_store({"groups": [
+            {"chat_id": int(chat_id), "title": str(title or "Группа")[:200],
+             "selected": bool(selected), "monitor_enabled": bool(monitoring)}
+            for chat_id, title, selected, monitoring in groups
+        ]})
+
     async def set_reactions(self, request: web.Request) -> web.Response:
         owner_id = self._authenticate(request)
         body = await self._json_body(request)
@@ -164,6 +216,11 @@ class SecretaryMiniAppService:
                 emojis = parse_reaction_emoji_list(body["emojis"])
                 await asyncio.to_thread(
                     AgentSessionStore.set_reaction_emoji_pool, feature, emojis,
+                )
+                self.secretary.agent_reaction_preferences_changed_handler()
+            elif feature in {"owner", "target"} and body.get("every") is not None:
+                await asyncio.to_thread(
+                    AgentSessionStore.set_reaction_frequency, owner_id, feature, int(body["every"]),
                 )
                 self.secretary.agent_reaction_preferences_changed_handler()
             elif feature == "target_user":
@@ -190,6 +247,119 @@ class SecretaryMiniAppService:
         self._authenticate(request)
         candidates = await self.secretary.agent_reaction_candidates_handler(0)
         return self._no_store({"users": candidates[:10]})
+
+    async def set_account_assignment(self, request: web.Request) -> web.Response:
+        owner_id = self._authenticate(request)
+        body = await self._json_body(request)
+        feature = str(body.get("feature") or "")
+        if feature not in ACCOUNT_FEATURE_LABELS:
+            raise web.HTTPBadRequest(text="Выбери функцию из списка.")
+        try:
+            account_id = int(body.get("telegram_user_id"))
+            account = next((row for row in await asyncio.to_thread(
+                AgentSessionStore.list_telegram_accounts, owner_id,
+            ) if int(row["telegram_user_id"]) == account_id and bool(row.get("enabled", 1))), None)
+            if account is None:
+                raise ValueError("Аккаунт не найден или выключен.")
+            valid, reason = await self.agent.validate_account_feature_access(account_id, feature)
+            if not valid:
+                raise ValueError(reason)
+            await asyncio.to_thread(AgentSessionStore.set_account_feature, owner_id, feature, account_id)
+            self.agent.wake_monitor_for_config_change()
+        except Exception as exc:
+            raise web.HTTPBadRequest(text=str(exc)[:300])
+        return self._no_store({"ok": True})
+
+    async def set_agent_control(self, request: web.Request) -> web.Response:
+        self._authenticate(request)
+        body = await self._json_body(request)
+        feature, enabled = body.get("feature"), body.get("enabled")
+        if feature not in {"emergency_stop", "summaries", "request_budget"} or not isinstance(enabled, bool):
+            raise web.HTTPBadRequest(text="Некорректная настройка агента.")
+        try:
+            if feature == "emergency_stop":
+                stopped = await asyncio.to_thread(AgentSessionStore.set_emergency_stop, enabled)
+                self.secretary.agent_emergency_stopped = stopped
+                if self.secretary.agent_reaction_preferences_changed_handler:
+                    self.secretary.agent_reaction_preferences_changed_handler()
+            elif feature == "summaries":
+                archive = (await self.secretary.agent_archive_config_handler()
+                           if self.secretary.agent_archive_config_handler else None)
+                if enabled and not archive:
+                    raise ValueError("Сначала подключи приватную группу в разделе «Архив» бота.")
+                await asyncio.to_thread(AgentSessionStore.set_scheduled_summaries_enabled, enabled)
+            else:
+                await asyncio.to_thread(AgentSessionStore.set_request_budget_enabled, enabled)
+        except Exception as exc:
+            raise web.HTTPBadRequest(text=str(exc)[:300])
+        return self._no_store({"ok": True})
+
+    async def list_tasks(self, request: web.Request) -> web.Response:
+        owner_id = self._authenticate(request)
+        tasks = await self.secretary._db(lambda conn: AgentTaskStore.list_recent(conn, owner_id, 12))
+        for task in tasks:
+            task["created_at"] = int(task.get("created_at") or 0)
+            task["updated_at"] = int(task.get("updated_at") or 0)
+            task["last_error"] = str(task.get("last_error") or "")[:160]
+        return self._no_store({"tasks": tasks})
+
+    async def create_task(self, request: web.Request) -> web.Response:
+        owner_id = self._authenticate(request)
+        body = await self._json_body(request)
+        question = str(body.get("question") or "").strip()
+        if not question or len(question) > 3000:
+            raise web.HTTPBadRequest(text="Напиши вопрос длиной от 1 до 3000 символов.")
+        if (not self.settings.agent_enabled or not self.agent.enabled
+                or await asyncio.to_thread(AgentSessionStore.emergency_stopped)):
+            raise web.HTTPBadRequest(text="Secretary Agent остановлен или выключен в конфигурации сервиса.")
+        selected_groups = await asyncio.to_thread(AgentSessionStore.selected_chat_ids, owner_id)
+        if not selected_groups:
+            raise web.HTTPBadRequest(text="Сначала выбери группу в разделе «Группы» секретаря.")
+        scope_peer_id = body.get("scope_peer_id")
+        if scope_peer_id is not None and scope_peer_id != "" and scope_peer_id != "all":
+            try:
+                scope_peer_id = int(scope_peer_id)
+            except (TypeError, ValueError):
+                raise web.HTTPBadRequest(text="Выбери группу из списка.")
+            if scope_peer_id not in selected_groups:
+                raise web.HTTPForbidden(text="Эта группа не выбрана для Secretary Agent.")
+        else:
+            scope_peer_id = None
+        progress_message = await self.secretary._api("sendMessage", {
+            "chat_id": owner_id,
+            "text": "Задача создана. Читаю выбранную переписку…" if scope_peer_id else
+                    "Задача создана. Читаю выбранные переписки…",
+        })
+        source_message_id = time.time_ns() // 1000
+        try:
+            task_id = await self.secretary._db(lambda conn: AgentTaskStore.enqueue_manual_question(
+                conn, owner_id, source_message_id, question, owner_id,
+                int(progress_message["message_id"]), scope_peer_id=scope_peer_id,
+            ))
+        except Exception:
+            try:
+                await self.secretary._api("editMessageText", {
+                    "chat_id": owner_id, "message_id": int(progress_message["message_id"]),
+                    "text": "Не удалось поставить задачу в очередь. Возможно, очередь уже заполнена.",
+                })
+            except Exception:
+                pass
+            raise
+        self.secretary.agent_task_wakeup.set()
+        return self._no_store({"ok": True, "task_id": task_id})
+
+    async def update_task(self, request: web.Request) -> web.Response:
+        owner_id = self._authenticate(request)
+        task_id, action = request.match_info["task_id"], request.match_info["action"]
+        if action == "cancel":
+            changed = await self.secretary._db(lambda conn: AgentTaskStore.cancel(conn, task_id, owner_id))
+        else:
+            changed = await self.secretary._db(lambda conn: AgentTaskStore.retry_failed(conn, task_id, owner_id))
+            if changed:
+                self.secretary.agent_task_wakeup.set()
+        if not changed:
+            raise web.HTTPConflict(text="Задача уже изменилась или действие для неё недоступно.")
+        return self._no_store({"ok": True})
 
     @staticmethod
     async def _json_body(request: web.Request) -> dict:
