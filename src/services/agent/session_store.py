@@ -1120,7 +1120,7 @@ class AgentSessionStore:
             conn.close()
 
     @staticmethod
-    def pending_reaction_messages(owner_user_id: int, limit: int = 20) -> list[tuple[int, int, int]]:
+    def pending_reaction_messages(owner_user_id: int, limit: int = 20) -> list[tuple[int, int, int, int]]:
         now = time.time()
         conn = get_connection()
         try:
@@ -1163,7 +1163,7 @@ class AgentSessionStore:
                    ORDER BY received_at, message_id LIMIT ?""",
                 (int(owner_user_id), int(target_user_id or -1), now, max(1, min(int(limit) * 50, 500))),
             ).fetchall()
-            result = []
+            result: list[tuple[int, int, int, int]] = []
             disable_keys: list[tuple[int, int]] = []
             for row in rows:
                 sender_id = int(row["sender_id"]) if row["sender_id"] is not None else None
@@ -1179,7 +1179,11 @@ class AgentSessionStore:
                     key,
                 )
                 if cur.rowcount:
-                    result.append((key[0], key[1], sender_id))
+                    # Use a stable sequence among the configured emojis instead
+                    # of random sampling. This guarantees the full pool gets a
+                    # turn when all its reactions are accepted by Telegram.
+                    reaction_ordinal = int(row["sender_ordinal"]) // every
+                    result.append((key[0], key[1], sender_id, max(0, reaction_ordinal - 1)))
                 if len(result) >= max(1, int(limit)):
                     break
             for offset in range(0, len(disable_keys), 400):

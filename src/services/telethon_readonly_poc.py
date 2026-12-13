@@ -6,7 +6,6 @@ import io
 import logging
 import os
 import re
-import secrets
 import tempfile
 import time
 import traceback
@@ -1042,10 +1041,10 @@ class TelethonReadonlyPoc:
         preferences = await asyncio.to_thread(AgentSessionStore.reaction_preferences, owner_id)
         client = await self._client_for_feature("reactions")
         if not await self._ensure_owner_session(client):
-            for peer_id, message_id, _sender_id in items:
+            for peer_id, message_id, _sender_id, _emoji_cycle_index in items:
                 await asyncio.to_thread(AgentSessionStore.finish_reaction, peer_id, message_id, "failed")
             return
-        for peer_id, message_id, sender_id in items:
+        for peer_id, message_id, sender_id, emoji_cycle_index in items:
             try:
                 await self._require_agent_active()
                 policy.require("send_reaction", autonomous=True)
@@ -1057,8 +1056,12 @@ class TelethonReadonlyPoc:
                 pool = tuple(preferences.get("owner_emojis", ())) if int(sender_id) == int(owner_id) else tuple(preferences.get("target_emojis", ()))
                 if not pool:
                     pool = OWNER_CUTE_REACTION_POOL if int(sender_id) == int(owner_id) else AUTO_REACTION_POOL
-                candidates = list(pool)
-                secrets.SystemRandom().shuffle(candidates)
+                if not pool:
+                    await asyncio.to_thread(AgentSessionStore.finish_reaction, peer_id, message_id, "failed")
+                    logger.warning("Automatic reaction skipped because its emoji pool is empty peer_id=%s", peer_id)
+                    continue
+                start = int(emoji_cycle_index) % len(pool)
+                candidates = list(pool[start:]) + list(pool[:start])
                 sent = False
                 invalid_emoji_error = None
                 for reaction_emoji in candidates:
