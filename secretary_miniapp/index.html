@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#10131e">
   <title>Секретарь · панель</title>
-  <link rel="stylesheet" href="/secretary/styles.css?v=1">
+  <link rel="stylesheet" href="/secretary/styles.css?v=3">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <script src="/secretary/app.js?v=1" defer></script>
+  <script src="/secretary/app.js?v=3" defer></script>
 </head>
 <body>
   <div class="ambient ambient-a"></div><div class="ambient ambient-b"></div>
@@ -25,6 +25,9 @@
     <nav class="tabs" aria-label="Разделы секретаря">
       <button class="tab active" data-tab="business" type="button"><span>☁</span><b>Личные чаты</b><small>Business</small></button>
       <button class="tab" data-tab="groups" type="button"><span>✿</span><b>Группы</b><small>Agent</small></button>
+      <button class="tab" data-tab="accounts" type="button"><span>◉</span><b>Аккаунты</b><small>Telegram</small></button>
+      <button class="tab" data-tab="controls" type="button"><span>⚙</span><b>Агент</b><small>Режимы</small></button>
+      <button class="tab" data-tab="tasks" type="button"><span>✎</span><b>Задачи</b><small>Вопросы к агенту</small></button>
     </nav>
     <section id="business-panel" class="panel active" aria-labelledby="business-heading">
       <div class="section-heading"><div><span class="section-label">BUSINESS</span><h2 id="business-heading">Секретарь в личке</h2></div><span id="business-count" class="count-pill">—</span></div>
@@ -38,8 +41,32 @@
       <div id="group-list" class="card-list"><div class="loading-card">Загружаю группы…</div></div>
       <section class="reactions-card">
         <div class="reaction-heading"><span class="feature-icon pink">♡</span><div><h3>Реакции в группах</h3><p>Для твоих сообщений и выбранного человека.</p></div></div>
+        <p class="section-description reaction-note">В наборе можно хранить до 20 эмодзи. Если появляются только некоторые из них, проверь разрешённые реакции в настройках группы: Telegram отклоняет остальные.</p>
         <div id="reaction-controls"></div>
       </section>
+    </section>
+    <section id="accounts-panel" class="panel" aria-labelledby="accounts-heading">
+      <div class="section-heading"><div><span class="section-label">TELEGRAM</span><h2 id="accounts-heading">Подключённые аккаунты</h2></div><span id="accounts-count" class="count-pill">—</span></div>
+      <p class="section-description">Назначь Telegram-аккаунт для каждой функции. Аккаунт должен состоять в выбранных группах и видеть архив, если функция его использует.</p>
+      <div id="account-list" class="card-list"><div class="loading-card">Загружаю аккаунты…</div></div>
+      <div class="empty-card">Новый аккаунт можно подключить через команду /telethonaccounts в Утилботе. Здесь выбирается, какой из подключённых аккаунтов выполняет каждую функцию.</div>
+    </section>
+    <section id="controls-panel" class="panel" aria-labelledby="controls-heading">
+      <div class="section-heading"><div><span class="section-label">AGENT</span><h2 id="controls-heading">Общие функции</h2></div></div>
+      <p class="section-description">Управление сводками, лимитом запросов и аварийной остановкой агента.</p>
+      <div id="global-controls" class="status-card"></div>
+    </section>
+    <section id="tasks-panel" class="panel" aria-labelledby="tasks-heading">
+      <div class="section-heading"><div><span class="section-label">SECRETARY AGENT</span><h2 id="tasks-heading">Задача по переписке</h2></div><button id="refresh-tasks" class="small-action" type="button">Обновить</button></div>
+      <p class="section-description">Задай вопрос по выбранной группе или по всем группам. Ответ придёт в личный чат с ботом.</p>
+      <form id="task-form" class="task-form">
+        <label for="task-scope">Где искать</label><select id="task-scope" class="select-control"><option value="all">Все выбранные группы</option></select>
+        <div class="quick-prompts"><button type="button" data-prompt="Что обсуждали за последний час? Перечисли главное кратко.">За час</button><button type="button" data-prompt="Что важного обсуждали за последние 12 часов? Выдели решения и открытые вопросы.">За 12 часов</button><button type="button" data-prompt="Сделай краткую сводку интересных обсуждений за последние сутки.">За сутки</button></div>
+        <label for="task-question">Твой вопрос</label><textarea id="task-question" class="emoji-input" rows="4" maxlength="3000" placeholder="Например: какие решения приняли и что осталось сделать?"></textarea>
+        <button class="submit-button" type="submit">Создать задачу</button>
+      </form>
+      <div class="section-heading task-list-heading"><div><span class="section-label">ИСТОРИЯ</span><h3>Последние задачи</h3></div><span id="tasks-count" class="count-pill">—</span></div>
+      <div id="task-list" class="card-list"><div class="loading-card">Загружаю задачи…</div></div>
     </section>
     <footer><span class="footer-star">✦</span> Настройки сохраняются сразу <span class="footer-star">✦</span></footer>
   </main>

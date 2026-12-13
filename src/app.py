@@ -2311,6 +2311,7 @@ async def telethon_accounts_callback(callback: CallbackQuery):
                 await callback.message.answer(f"❌ {reason}")
                 return
             await asyncio.to_thread(AgentSessionStore.set_account_feature, owner_id, feature, account_id)
+            telethon_readonly_poc.wake_monitor_for_config_change()
             await callback.message.answer(f"✅ {reason} Функция «{_AGENT_ACCOUNT_FEATURE_LABELS[feature]}» назначена.")
             await _show_telethon_accounts(callback)
             return
@@ -4309,6 +4310,8 @@ async def main():
             agent_group_action_toggle_handler=_secretary_agent_toggle_group_action,
             agent_reaction_candidates_handler=_secretary_agent_reaction_candidates,
             agent_reaction_preferences_changed_handler=_secretary_agent_reaction_preferences_changed,
+            agent_account_feature_validate_handler=telethon_readonly_poc.validate_account_feature_access,
+            agent_account_feature_changed_handler=telethon_readonly_poc.wake_monitor_for_config_change,
             agent_archive_groups_handler=_secretary_agent_archive_groups,
             agent_archive_config_handler=_secretary_agent_archive_config,
             agent_archive_clear_handler=_secretary_agent_archive_clear,
