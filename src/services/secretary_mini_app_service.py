@@ -43,7 +43,10 @@ class SecretaryMiniAppService:
         app.router.add_get("/api/secretary/group-candidates", self.group_candidates)
         app.router.add_get("/api/secretary/reaction-candidates", self.reaction_candidates)
         app.router.add_post("/api/secretary/business/{chat_id:\\d+}", self.set_business_mode)
-        app.router.add_post("/api/secretary/groups/{chat_id:\\d+}", self.set_group_feature)
+        # Telegram supergroup IDs are negative (for example -100123...).
+        # Accept the sign so feature toggles reach set_group_feature instead
+        # of returning a misleading 404.
+        app.router.add_post("/api/secretary/groups/{chat_id:-?\\d+}", self.set_group_feature)
         app.router.add_post("/api/secretary/reactions", self.set_reactions)
         app.router.add_post("/api/secretary/accounts/assignment", self.set_account_assignment)
         app.router.add_post("/api/secretary/agent-control", self.set_agent_control)
