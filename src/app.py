@@ -1946,7 +1946,7 @@ async def help_handler(message: Message):
         "/drive_backup — сохранить снимок базы в Google Drive.\n"
         "/drive_backups — список копий Drive и восстановление.\n"
         "/status — проверить состояние и дату последнего снимка.\n"
-        "/telethonaccounts — подключить до 10 Telegram-аккаунтов и назначить им функции агента.",
+        "/telethonaccounts — подключить до 10 аккаунтов и открыть отдельный профиль каждого.",
         reply_markup=main_menu_keyboard(),
     )
 
@@ -2196,26 +2196,16 @@ async def telethon_readonly_poc_callback(callback: CallbackQuery):
         await callback.message.answer(f"❌ Действие не выполнено ({type(exc).__name__}). Отправь /telethonpoc.")
 
 
-_AGENT_ACCOUNT_FEATURE_LABELS = {
-    "monitor": "Мониторинг групп",
-    "reactions": "Реакции",
-    "archive": "Архив и бэкофилл",
-    "analysis": "Чтение и AI-анализ",
-    "replies": "Отправка ответов",
-    "memory": "Память",
-}
-
-
 async def _show_telethon_accounts(target: Message | CallbackQuery) -> None:
     owner_id = int(settings.secretary_owner_user_id)
     accounts = await asyncio.to_thread(AgentSessionStore.list_telegram_accounts, owner_id)
     rows = []
     for account in accounts:
         account_id = int(account["telegram_user_id"])
-        is_primary = account_id == owner_id
+        is_primary = bool(account.get("primary"))
         enabled = bool(account.get("enabled", 1))
         label = account.get("first_name") or account.get("telegram_username") or str(account_id)
-        marker = "⭐" if is_primary else ("⏸" if not enabled else ("🟢" if telethon_readonly_poc.account_connected(account_id) else "💾"))
+        marker = "✅" if account.get("active") else "⭐" if is_primary else ("⏸" if not enabled else ("🟢" if telethon_readonly_poc.account_connected(account_id) else "💾"))
         rows.append([InlineKeyboardButton(
             text=f"{marker} {str(label)[:32]} · {account_id}",
             callback_data=f"telethonaccounts:account:{account_id}",
@@ -2225,8 +2215,8 @@ async def _show_telethon_accounts(target: Message | CallbackQuery) -> None:
     markup = InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
     text = (
         f"👥 Telegram-аккаунты Secretary: {len(accounts)}/10\n\n"
-        "Выбери аккаунт, чтобы назначить ему функции. Один аккаунт может отвечать за несколько функций. "
-        "Аккаунт должен состоять во всех выбранных группах; для архивных функций ему также нужен доступ к приватному архиву."
+        "Выбери аккаунт, чтобы открыть его профиль. Группы, мониторинг, архивные режимы, анализ и реакции настраиваются отдельно. "
+        "Все включённые аккаунты обрабатывают свои профили параллельно. Одну группу можно добавить в несколько профилей."
     )
     if isinstance(target, CallbackQuery) and target.message:
         await target.message.edit_text(text, reply_markup=markup)
@@ -2269,17 +2259,18 @@ async def telethon_accounts_callback(callback: CallbackQuery):
             if account is None:
                 await callback.message.answer("Аккаунт уже удалён или не найден.")
                 return
-            primary = account_id == owner_id
-            features = []
+            primary = bool(account.get("primary"))
             enabled = bool(account.get("enabled", 1))
-            if primary or enabled:
-                for feature, label in _AGENT_ACCOUNT_FEATURE_LABELS.items():
-                    current = await asyncio.to_thread(AgentSessionStore.account_for_feature, owner_id, feature)
-                    prefix = "✅ " if current == account_id else ""
-                    features.append([InlineKeyboardButton(
-                        text=f"{prefix}{label}",
-                        callback_data=f"telethonaccounts:feature:{feature}:{account_id}",
-                    )])
+            if not enabled and not primary:
+                await callback.message.answer("Сначала включи этот аккаунт, чтобы открыть его настройки.")
+                return
+            await asyncio.to_thread(AgentSessionStore.set_active_profile_account, owner_id, account_id)
+            telethon_readonly_poc.wake_monitor_for_config_change()
+            groups = await asyncio.to_thread(AgentSessionStore.selected_group_settings, owner_id, account_id)
+            features = [[InlineKeyboardButton(
+                text="👥 Настроить группы и функции",
+                callback_data="agent:groups",
+            )]]
             if not primary:
                 features.append([InlineKeyboardButton(
                     text="⏸ Выключить" if enabled else "▶️ Включить",
@@ -2297,23 +2288,14 @@ async def telethon_accounts_callback(callback: CallbackQuery):
             )
             await callback.message.edit_text(
                 f"Аккаунт {account.get('first_name') or account.get('telegram_username') or account_id} · {account_id}\n"
-                f"Статус: {status}.\n\nВыбери функцию, которую будет выполнять этот аккаунт. "
-                + ("Назначение действует для всех выбранных групп." if enabled or primary else "Включи аккаунт, чтобы назначать ему функции."),
+                f"Статус: {status}.\nПрофиль выбран. Групп в профиле: {len(groups)}.\n\n"
+                "Группы и режимы теперь сохраняются отдельно для выбранного аккаунта. "
+                "Открой Secretary → Агент → Группы, чтобы изменить их.",
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=features),
             )
             return
         if action == "feature" and len(parts) == 4:
-            feature, account_id = parts[2], int(parts[3])
-            if feature not in _AGENT_ACCOUNT_FEATURE_LABELS:
-                raise ValueError("Неизвестная функция.")
-            valid, reason = await telethon_readonly_poc.validate_account_feature_access(account_id, feature)
-            if not valid:
-                await callback.message.answer(f"❌ {reason}")
-                return
-            await asyncio.to_thread(AgentSessionStore.set_account_feature, owner_id, feature, account_id)
-            telethon_readonly_poc.wake_monitor_for_config_change()
-            await callback.message.answer(f"✅ {reason} Функция «{_AGENT_ACCOUNT_FEATURE_LABELS[feature]}» назначена.")
-            await _show_telethon_accounts(callback)
+            await callback.message.answer("Выбери профиль целиком в списке аккаунтов; функции больше не назначаются по одной.")
             return
         if action == "toggle" and len(parts) == 4:
             account_id, enable = int(parts[2]), bool(int(parts[3]))
@@ -2322,7 +2304,7 @@ async def telethon_accounts_callback(callback: CallbackQuery):
                 text = "Аккаунт включён."
             else:
                 await telethon_readonly_poc.disable_linked_account(account_id)
-                text = "Аккаунт выключен, назначения функций сброшены."
+                text = "Аккаунт выключен. Его профиль сохранён и снова заработает после включения."
             await callback.message.answer(text)
             await _show_telethon_accounts(callback)
             return
@@ -4138,21 +4120,29 @@ async def _secretary_agent_question(question: str, task_id: str | None = None,
     )
 
 
-async def _secretary_agent_groups() -> list[tuple[int, str, bool, bool]]:
-    groups = await telethon_readonly_poc.list_groups()
+async def _secretary_agent_groups(account_user_id: int | None = None) -> list[tuple[int, str, bool, bool]]:
+    account_id = await asyncio.to_thread(
+        AgentSessionStore.profile_account_id, settings.secretary_owner_user_id, account_user_id,
+    )
+    groups = await telethon_readonly_poc.list_groups(account_id)
     selected_ids = await asyncio.to_thread(
         AgentSessionStore.selected_chat_ids,
         settings.secretary_owner_user_id,
+        account_id,
     )
     monitored_ids = await asyncio.to_thread(
         AgentSessionStore.monitoring_status,
         settings.secretary_owner_user_id,
+        account_id,
     )
     return [(chat_id, title, chat_id in selected_ids, chat_id in monitored_ids) for chat_id, title in groups]
 
 
-async def _secretary_agent_toggle_group(chat_id: int) -> bool:
-    groups = await telethon_readonly_poc.list_groups()
+async def _secretary_agent_toggle_group(chat_id: int, account_user_id: int | None = None) -> bool:
+    account_id = await asyncio.to_thread(
+        AgentSessionStore.profile_account_id, settings.secretary_owner_user_id, account_user_id,
+    )
+    groups = await telethon_readonly_poc.list_groups(account_id)
     title = next((name for group_id, name in groups if group_id == int(chat_id)), None)
     if title is None:
         raise ValueError("Group is no longer available in the Telegram account's recent dialogs.")
@@ -4161,44 +4151,56 @@ async def _secretary_agent_toggle_group(chat_id: int) -> bool:
         settings.secretary_owner_user_id,
         int(chat_id),
         title,
+        account_id,
     )
     telethon_readonly_poc.wake_monitor_for_config_change()
     return selected
 
 
-async def _secretary_agent_toggle_monitor(chat_id: int) -> bool | None:
+async def _secretary_agent_toggle_monitor(chat_id: int, account_user_id: int | None = None) -> bool | None:
+    account_id = await asyncio.to_thread(
+        AgentSessionStore.profile_account_id, settings.secretary_owner_user_id, account_user_id,
+    )
     monitoring = await asyncio.to_thread(
         AgentSessionStore.toggle_monitoring,
         settings.secretary_owner_user_id,
         int(chat_id),
+        account_id,
     )
     telethon_readonly_poc.wake_monitor_for_config_change()
     return monitoring
 
 
-async def _secretary_agent_group_action_modes() -> dict[int, dict[str, bool]]:
+async def _secretary_agent_group_action_modes(account_user_id: int | None = None) -> dict[int, dict[str, bool]]:
+    account_id = await asyncio.to_thread(
+        AgentSessionStore.profile_account_id, settings.secretary_owner_user_id, account_user_id,
+    )
     return await asyncio.to_thread(
-        AgentSessionStore.group_action_modes, settings.secretary_owner_user_id,
+        AgentSessionStore.group_action_modes, settings.secretary_owner_user_id, account_id,
     )
 
 
-async def _secretary_agent_toggle_group_action(chat_id: int, action: str) -> bool:
+async def _secretary_agent_toggle_group_action(chat_id: int, action: str,
+                                              account_user_id: int | None = None) -> bool:
+    account_id = await asyncio.to_thread(
+        AgentSessionStore.profile_account_id, settings.secretary_owner_user_id, account_user_id,
+    )
     if action == "analysis" and not settings.agent_enabled:
         modes = await asyncio.to_thread(
-            AgentSessionStore.group_action_modes, settings.secretary_owner_user_id,
+            AgentSessionStore.group_action_modes, settings.secretary_owner_user_id, account_id,
         )
         if not modes.get(int(chat_id), {}).get("auto_analysis"):
             raise RuntimeError("Агент отключён общим флагом AGENT_ENABLED в Render.")
     if action == "memory":
         modes = await asyncio.to_thread(
-            AgentSessionStore.group_action_modes, settings.secretary_owner_user_id,
+            AgentSessionStore.group_action_modes, settings.secretary_owner_user_id, account_id,
         )
         if not modes.get(int(chat_id), {}).get("auto_memory") and await asyncio.to_thread(
             AgentArchiveStore.get_config, settings.secretary_owner_user_id,
         ) is None:
             raise RuntimeError("Для хранения памяти сначала подключи приватный архив.")
     enabled = await asyncio.to_thread(
-        AgentSessionStore.toggle_group_action, settings.secretary_owner_user_id, int(chat_id), action,
+        AgentSessionStore.toggle_group_action, settings.secretary_owner_user_id, int(chat_id), action, account_id,
     )
     telethon_readonly_poc.wake_monitor_for_config_change()
     return enabled
@@ -4215,24 +4217,34 @@ def _secretary_agent_reaction_preferences_changed() -> None:
     telethon_readonly_poc.wake_monitor_for_reaction_change()
 
 
-async def _secretary_agent_archive_modes() -> dict[int, str]:
-    return await asyncio.to_thread(AgentSessionStore.archive_modes, settings.secretary_owner_user_id)
+async def _secretary_agent_archive_modes(account_user_id: int | None = None) -> dict[int, str]:
+    account_id = await asyncio.to_thread(
+        AgentSessionStore.profile_account_id, settings.secretary_owner_user_id, account_user_id,
+    )
+    return await asyncio.to_thread(AgentSessionStore.archive_modes, settings.secretary_owner_user_id, account_id)
 
 
-async def _secretary_agent_set_archive_mode(chat_id: int, mode: str) -> str:
+async def _secretary_agent_set_archive_mode(chat_id: int, mode: str,
+                                           account_user_id: int | None = None) -> str:
+    account_id = await asyncio.to_thread(
+        AgentSessionStore.profile_account_id, settings.secretary_owner_user_id, account_user_id,
+    )
     if mode != "none" and await asyncio.to_thread(
         AgentArchiveStore.get_config, settings.secretary_owner_user_id,
     ) is None:
         raise RuntimeError("Сначала подключи приватную группу в разделе «Архив».")
     result = await asyncio.to_thread(
-        AgentSessionStore.set_archive_mode, settings.secretary_owner_user_id, int(chat_id), mode,
+        AgentSessionStore.set_archive_mode, settings.secretary_owner_user_id, int(chat_id), mode, account_id,
     )
     telethon_readonly_poc.wake_monitor_for_config_change()
     return result
 
 
-async def _secretary_agent_archive_groups() -> list[tuple[int, str]]:
-    return await telethon_readonly_poc.list_groups()
+async def _secretary_agent_archive_groups(account_user_id: int | None = None) -> list[tuple[int, str]]:
+    account_id = await asyncio.to_thread(
+        AgentSessionStore.profile_account_id, settings.secretary_owner_user_id, account_user_id,
+    )
+    return await telethon_readonly_poc.list_groups(account_id)
 
 
 async def _secretary_agent_archive_config() -> dict | None:

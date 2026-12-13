@@ -4,8 +4,7 @@
   tg?.ready(); tg?.expand();
   const headers = { "X-Telegram-Init-Data": tg?.initData || "", "Content-Type": "application/json" };
   const $ = (id) => document.getElementById(id);
-  const state = { business: [], groups: [], reactions: {}, agent: {}, accounts: [], accountAssignments: {}, tasks: [], selectedTab: "business" };
-  const accountFeatures = { monitor:"Мониторинг групп", reactions:"Реакции", archive:"Архив и загрузка истории", analysis:"Чтение и AI-анализ", replies:"Отправка ответов", memory:"Память" };
+  const state = { business: [], groups: [], reactions: {}, agent: {}, accounts: [], selectedAccountId: 0, tasks: [], selectedTab: "business" };
   const modeNames = { bydlo: "Быдло", troll: "Тролль", office: "Офис", reshala: "Решала" };
   const modeDescriptions = {
     bydlo: "Резкий и нарочито грубый стиль.", troll: "Ироничный и провокационный стиль.",
@@ -15,6 +14,9 @@
   function toast(message) { const el = $("toast"); el.textContent = message; el.classList.add("visible"); clearTimeout(toast.timer); toast.timer = setTimeout(() => el.classList.remove("visible"), 2200); tg?.HapticFeedback?.notificationOccurred?.("success"); }
   function fail(message) { const el = $("notice"); el.textContent = message; el.hidden = false; el.scrollIntoView({ behavior:"smooth", block:"nearest" }); }
   async function api(path, body) {
+    if (body && (path.startsWith("/api/secretary/groups/") || path === "/api/secretary/reactions")) {
+      body = { ...body, account_id: state.selectedAccountId };
+    }
     const response = await fetch(path, { method: body ? "POST" : "GET", headers, body: body ? JSON.stringify(body) : undefined });
     if (!response.ok) { const message = (await response.text()).slice(0, 360); throw new Error(message || "Не удалось выполнить действие."); }
     return response.json();
@@ -32,6 +34,8 @@
   }
   function renderGroups() {
     $("groups-count").textContent = state.groups.length;
+    const activeAccount=state.accounts.find(a=>Number(a.telegram_user_id)===Number(state.selectedAccountId));
+    $("profile-context").textContent=`Профиль: ${activeAccount?.primary?"⭐ Основной · ":""}${activeAccount?.name||activeAccount?.username||state.selectedAccountId}. Все изменения ниже относятся только к нему.`;
     const ready = state.agent.enabled;
     $("agent-status").innerHTML = ready
       ? `<span class="status-icon">✦</span><span><strong>${state.agent.emergency_stop ? "Агент остановлен" : state.agent.analysis_enabled ? "Агент готов" : "Агент на связи"}</strong><br>${state.agent.emergency_stop ? "Сработала аварийная остановка." : state.agent.archive_configured ? "Архив подключён." : "Архив не подключён — режимы сохранения и автопамять недоступны."} ${state.agent.analysis_enabled ? "Анализ включён в конфигурации." : "Автоанализ отключён в настройках Render."}</span>`
@@ -61,9 +65,12 @@
   function renderAccounts() {
     $("accounts-count").textContent = `${state.accounts.filter(a=>a.enabled).length}/${state.accounts.length}`;
     if (!state.accounts.length) { $("account-list").innerHTML = '<div class="empty-card">Не найден подключённый Telegram-аккаунт. Подключи основной через /telethonpoc, дополнительные — через /telethonaccounts в Утилботе.</div>'; return; }
-    const options = state.accounts.filter(a=>a.enabled).map(a=>`<option value="${a.telegram_user_id}">${esc(a.primary?"⭐ Основной · "+a.name:("@"+(a.username||a.name)+" · "+a.telegram_user_id))}</option>`).join("");
-    $("account-list").innerHTML = Object.entries(accountFeatures).map(([feature,label])=>{const current=Number(state.accountAssignments[feature]||0);return `<div class="account-setting"><span class="feature-icon green">◉</span><span class="toggle-info"><strong>${esc(label)}</strong><small>Назначенный аккаунт: ${esc(state.accounts.find(a=>a.telegram_user_id===current)?.name||`ID ${current}`)}</small></span><select class="select-control account-select" data-account-feature="${feature}" aria-label="Аккаунт для функции ${esc(label)}">${options}</select></div>`;}).join("");
-    document.querySelectorAll("[data-account-feature]").forEach(select=>{select.value=String(state.accountAssignments[select.dataset.accountFeature]||state.accounts.find(a=>a.primary)?.telegram_user_id||"");});
+    $("account-list").innerHTML = state.accounts.map(a=>{
+      const id=Number(a.telegram_user_id), active=id===Number(state.selectedAccountId);
+      const label=a.primary?`⭐ Основной · ${a.name}`:`@${a.username||a.name} · ${id}`;
+      const disabled=!a.enabled;
+      return `<button type="button" class="chat-card account-profile-card ${active?"profile-active":""}" data-account-select="${id}" ${disabled?"disabled":""}><span class="avatar ${active?"green":""}">${esc(initials(a.name||label))}</span><span class="card-copy"><strong>${esc(label)}</strong><small>${disabled?"Выключен · включи через /telethonaccounts":active?"Сейчас настраивается этот профиль":"Отдельные группы и параметры"}</small></span><span class="card-trailing"><span class="mode-pill ${active?"":"off"}">${disabled?"Выключен":active?"Выбран":"Выбрать"}</span><span class="chevron">${disabled?"⏸":"›"}</span></span></button>`;
+    }).join("");
   }
   function renderGlobalControls() {
     const a=state.agent;
@@ -105,14 +112,14 @@
     content.innerHTML='<div class="loading-card">Загружаю недавние Telegram-группы…</div>';
     dialog.dataset.groupIndex=""; dialog.dataset.businessIndex=""; dialog.showModal();
     try {
-      const {groups=[]}=await api("/api/secretary/group-candidates");
+      const {groups=[]}=await api(`/api/secretary/group-candidates?account_id=${state.selectedAccountId}`);
       const available=groups.filter(g=>!g.selected);
-      content.innerHTML=`<div class="sheet-title"><span class="avatar green">＋</span><h2>Добавить группу</h2><p>Выбери группу из недавних диалогов основного Telegram-аккаунта. Мониторинг после добавления останется выключен.</p></div><div class="setting-group">${available.length?available.map(g=>`<button class="mode-choice" data-candidate-group="${g.chat_id}" data-candidate-title="${esc(g.title)}" type="button"><span><strong>${esc(g.title)}</strong><small>Пока не добавлена</small></span><span class="choice-check">＋</span></button>`).join(""):'<div class="empty-card">Новых групп не нашлось. Напиши что-нибудь в нужной группе от подключённого аккаунта, затем обнови список.</div>'}</div>`;
+      content.innerHTML=`<div class="sheet-title"><span class="avatar green">＋</span><h2>Добавить группу</h2><p>Показываю группы выбранного Telegram-аккаунта. Новая группа добавится только в его профиль.</p></div><div class="setting-group">${available.length?available.map(g=>`<button class="mode-choice" data-candidate-group="${g.chat_id}" data-candidate-title="${esc(g.title)}" type="button"><span><strong>${esc(g.title)}</strong><small>Добавить в профиль</small></span><span class="choice-check">＋</span></button>`).join(""):'<div class="empty-card">Новых групп не нашлось. Убедись, что выбранный аккаунт состоит в нужной группе, затем обнови список.</div>'}</div>`;
     } catch(error) { content.innerHTML=`<div class="empty-card">${esc(error.message)}</div>`; }
   }
   async function refresh() {
     $("notice").hidden=true;
-    try { const data=await api("/api/secretary/state"); state.business=data.business_chats||[]; state.groups=data.groups||[]; state.reactions=data.reactions||{}; state.agent=data.agent||{}; state.accounts=data.accounts||[]; state.accountAssignments=data.account_assignments||{}; renderBusiness(); renderGroups(); renderAccounts(); renderGlobalControls(); renderTaskScope();if(state.selectedTab==="tasks")await loadTasks(); }
+    try { const remembered=Number(localStorage.getItem("secretary-profile-account")||0); let data; try { data=await api(remembered?`/api/secretary/state?account_id=${remembered}`:"/api/secretary/state"); } catch(error) { localStorage.removeItem("secretary-profile-account"); data=await api("/api/secretary/state"); } state.business=data.business_chats||[]; state.groups=data.groups||[]; state.reactions=data.reactions||{}; state.agent=data.agent||{}; state.accounts=data.accounts||[]; state.selectedAccountId=Number(data.selected_account_id||0); if(state.selectedAccountId)localStorage.setItem("secretary-profile-account",String(state.selectedAccountId)); renderBusiness(); renderGroups(); renderAccounts(); renderGlobalControls(); renderTaskScope();if(state.selectedTab==="tasks")await loadTasks(); }
     catch(error) { fail(error.message.includes("Открой Mini App") ? "Открой эту страницу из Telegram-бота секретаря: авторизация Mini App работает только внутри Telegram." : error.message); $("business-list").innerHTML='<div class="empty-card">Не получилось загрузить настройки.</div>'; }
   }
   async function withUpdate(button, action) { if(button) button.disabled=true; try { await action(); await refresh(); toast("Сохранено"); } catch(error) { fail(error.message); } finally { if(button) button.disabled=false; } }
@@ -129,11 +136,11 @@
   $("chat-dialog").addEventListener("change",event=>{const control=event.target.closest('[data-feature="archive_mode"]');if(!control)return;const group=state.groups[Number(event.currentTarget.dataset.groupIndex)];withUpdate(control,()=>api(`/api/secretary/groups/${group.chat_id}`,{action:"archive_mode",value:control.value}));});
   $("reaction-controls").addEventListener("click",async event=>{
     const toggle=event.target.closest("[data-reaction]");if(toggle){const feature=toggle.dataset.reaction;withUpdate(toggle,()=>api("/api/secretary/reactions",{feature,enabled:!state.reactions[`${feature}_enabled`]}));return;}
-    const emojis=event.target.closest("[data-emojis]");if(emojis){const feature=emojis.dataset.emojis;const current=(state.reactions[`${feature}_emojis`]||[]).join("\n");$("dialog-content").innerHTML=`<div class="sheet-title"><span class="avatar">✦</span><h2>Выбери реакции</h2><p>Вставь до 20 эмодзи — каждое с новой строки или просто подряд. Бот случайно выбирает из всего списка. Telegram может отклонить эмодзи, которые запрещены в настройках конкретной группы.</p></div><div class="setting-group"><textarea id="emoji-input" class="emoji-input" rows="5" maxlength="160" placeholder="✨\n💜\n🫶">${esc(current)}</textarea><button class="mode-choice selected" data-dialog-action="save-emojis" type="button"><strong>Сохранить набор</strong><span class="choice-check">✓</span></button></div>`;$("chat-dialog").dataset.businessIndex="";$("chat-dialog").dataset.groupIndex="";$("chat-dialog").dataset.reactionFeature=feature;$("chat-dialog").showModal();return;}
-    const pick=event.target.closest("[data-pick-user]");if(pick){try{pick.disabled=true;const {users}=await api("/api/secretary/reaction-candidates");if(!users.length){toast("Пока нет недавних участников для выбора");return;}$("dialog-content").innerHTML=`<div class="sheet-title"><span class="avatar green">♡</span><h2>Кому ставить реакции?</h2><p>Показываю людей, которые недавно писали в группах агента.</p></div><div class="setting-group"><select id="target-user" class="select-control">${users.map(u=>`<option value="${u.user_id}" data-name="${esc(u.display_name)}">${esc(u.display_name)}</option>`).join("")}</select><button class="mode-choice selected" data-dialog-action="save-target" type="button"><strong>Выбрать человека</strong><span class="choice-check">✓</span></button></div>`;$("chat-dialog").dataset.businessIndex="";$("chat-dialog").dataset.groupIndex="";$("chat-dialog").showModal();}catch(error){fail(error.message);}finally{pick.disabled=false;}}
+    const emojis=event.target.closest("[data-emojis]");if(emojis){const feature=emojis.dataset.emojis;const current=(state.reactions[`${feature}_emojis`]||[]).join("\n");$("dialog-content").innerHTML=`<div class="sheet-title"><span class="avatar">✦</span><h2>Выбери реакции</h2><p>Вставь до 20 эмодзи — каждое с новой строки или просто подряд. Бот случайно выбирает из всего списка.</p></div><div class="setting-group"><textarea id="emoji-input" class="emoji-input" rows="5" maxlength="160" placeholder="✨\n💜\n🫶">${esc(current)}</textarea><button class="mode-choice selected" data-dialog-action="save-emojis" type="button"><strong>Сохранить набор</strong><span class="choice-check">✓</span></button></div>`;$("chat-dialog").dataset.businessIndex="";$("chat-dialog").dataset.groupIndex="";$("chat-dialog").dataset.reactionFeature=feature;$("chat-dialog").showModal();return;}
+    const pick=event.target.closest("[data-pick-user]");if(pick){try{pick.disabled=true;const {users}=await api(`/api/secretary/reaction-candidates?account_id=${state.selectedAccountId}`);if(!users.length){toast("Пока нет недавних участников для выбора");return;}$("dialog-content").innerHTML=`<div class="sheet-title"><span class="avatar green">♡</span><h2>Кому ставить реакции?</h2><p>Показываю людей, которые недавно писали в группах агента.</p></div><div class="setting-group"><select id="target-user" class="select-control">${users.map(u=>`<option value="${u.user_id}" data-name="${esc(u.display_name)}">${esc(u.display_name)}</option>`).join("")}</select><button class="mode-choice selected" data-dialog-action="save-target" type="button"><strong>Выбрать человека</strong><span class="choice-check">✓</span></button></div>`;$("chat-dialog").dataset.businessIndex="";$("chat-dialog").dataset.groupIndex="";$("chat-dialog").showModal();}catch(error){fail(error.message);}finally{pick.disabled=false;}}
   });
   $("reaction-controls").addEventListener("change",event=>{const select=event.target.closest("[data-frequency]");if(!select)return;const feature=select.dataset.frequency;withUpdate(select,()=>api("/api/secretary/reactions",{feature,every:Number(select.value)}));});
-  $("account-list").addEventListener("change",event=>{const select=event.target.closest("[data-account-feature]");if(!select)return;withUpdate(select,()=>api("/api/secretary/accounts/assignment",{feature:select.dataset.accountFeature,telegram_user_id:Number(select.value)}));});
+  $("account-list").addEventListener("click",event=>{const button=event.target.closest("[data-account-select]");if(!button)return;const id=Number(button.dataset.accountSelect);withUpdate(button,async()=>{await api("/api/secretary/accounts/select",{telegram_user_id:id});state.selectedAccountId=id;localStorage.setItem("secretary-profile-account",String(id));});});
   $("global-controls").addEventListener("click",event=>{const toggle=event.target.closest("[data-agent-control]");if(!toggle)return;const feature=toggle.dataset.agentControl;const key=feature==="emergency_stop"?"emergency_stop":feature==="summaries"?"summaries_enabled":"request_budget_enabled";withUpdate(toggle,()=>api("/api/secretary/agent-control",{feature,enabled:!state.agent[key]}));});
   $("task-form").addEventListener("submit",async event=>{event.preventDefault();const button=event.currentTarget.querySelector('[type="submit"]'),question=$("task-question").value.trim();if(!question){fail("Напиши вопрос или выбери готовый вариант.");return;}await withUpdate(button,async()=>{await api("/api/secretary/tasks",{question,scope_peer_id:$("task-scope").value});$("task-question").value="";});});
   $("task-form").addEventListener("click",event=>{const prompt=event.target.closest("[data-prompt]");if(prompt){$("task-question").value=prompt.dataset.prompt;$("task-question").focus();}});

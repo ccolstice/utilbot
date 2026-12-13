@@ -113,13 +113,17 @@ class AgentArchiveStore:
         try:
             rows = conn.execute(
                 """SELECT r.source_peer_id, r.source_message_id, r.archive_chat_id,
-                          r.archive_message_id, r.source_date, r.search_text, s.title
+                          r.archive_message_id, r.source_date, r.search_text,
+                          (SELECT s.title FROM agent_account_groups s
+                           WHERE s.peer_id=r.source_peer_id AND s.owner_user_id=?
+                           ORDER BY s.updated_at DESC LIMIT 1) AS title
                    FROM agent_archive_refs r
-                   JOIN agent_selected_chats s ON s.chat_id=r.source_peer_id AND s.owner_user_id=?
                    WHERE r.copy_status='copied' AND r.search_text_folded IS NOT NULL
+                     AND EXISTS (SELECT 1 FROM agent_account_groups s
+                                 WHERE s.peer_id=r.source_peer_id AND s.owner_user_id=?)
                      AND (? IS NULL OR r.source_peer_id=?) AND """ + predicates + """
                    ORDER BY r.source_date DESC, r.source_message_id DESC LIMIT ? OFFSET ?""",
-                (int(owner_user_id), int(peer_id) if peer_id is not None else None,
+                (int(owner_user_id), int(owner_user_id), int(peer_id) if peer_id is not None else None,
                  int(peer_id) if peer_id is not None else None, *terms, max(1, min(int(limit), 21)),
                  max(0, min(int(offset), 10000))),
             ).fetchall()
@@ -133,8 +137,9 @@ class AgentArchiveStore:
         try:
             row = conn.execute(
                 """SELECT COUNT(*) AS count FROM agent_archive_refs r
-                   JOIN agent_selected_chats s ON s.chat_id=r.source_peer_id AND s.owner_user_id=?
                    WHERE r.copy_status='copied' AND r.search_text_folded IS NULL
+                     AND EXISTS (SELECT 1 FROM agent_account_groups s
+                                 WHERE s.peer_id=r.source_peer_id AND s.owner_user_id=?)
                      AND (? IS NULL OR r.source_peer_id=?)""",
                 (int(owner_user_id), int(peer_id) if peer_id is not None else None,
                  int(peer_id) if peer_id is not None else None),

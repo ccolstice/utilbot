@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#10131e">
   <title>Секретарь · панель</title>
-  <link rel="stylesheet" href="/secretary/styles.css?v=3">
+  <link rel="stylesheet" href="/secretary/styles.css?v=5">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <script src="/secretary/app.js?v=3" defer></script>
+  <script src="/secretary/app.js?v=5" defer></script>
 </head>
 <body>
   <div class="ambient ambient-a"></div><div class="ambient ambient-b"></div>
@@ -37,20 +37,21 @@
     <section id="groups-panel" class="panel" aria-labelledby="groups-heading">
       <div class="section-heading"><div><span class="section-label">SECRETARY AGENT</span><h2 id="groups-heading">Функции в группах</h2></div><span id="groups-count" class="count-pill">—</span></div>
       <p class="section-description">Выбери группу, чтобы включить только нужные функции. Каждая настройка действует отдельно.</p>
+      <p id="profile-context" class="profile-context"></p>
       <div id="agent-status" class="status-card"></div>
       <button id="add-group" class="submit-button add-group-button" type="button">＋ Добавить группу из Telegram</button>
       <div id="group-list" class="card-list"><div class="loading-card">Загружаю группы…</div></div>
       <section class="reactions-card">
         <div class="reaction-heading"><span class="feature-icon pink">♡</span><div><h3>Реакции в группах</h3><p>Для твоих сообщений и выбранного человека.</p></div></div>
-        <p class="section-description reaction-note">В наборе можно хранить до 20 эмодзи. Если появляются только некоторые из них, проверь разрешённые реакции в настройках группы: Telegram отклоняет остальные.</p>
+        <p class="section-description reaction-note">В наборе можно хранить до 20 эмодзи. Бот выбирает из всего сохранённого списка.</p>
         <div id="reaction-controls"></div>
       </section>
     </section>
     <section id="accounts-panel" class="panel" aria-labelledby="accounts-heading">
       <div class="section-heading"><div><span class="section-label">TELEGRAM</span><h2 id="accounts-heading">Подключённые аккаунты</h2></div><span id="accounts-count" class="count-pill">—</span></div>
-      <p class="section-description">Назначь Telegram-аккаунт для каждой функции. Аккаунт должен состоять в выбранных группах и видеть архив, если функция его использует.</p>
+      <p class="section-description">Сначала выбери аккаунт. Его группы, реакции и режимы хранятся отдельно; аккаунты могут работать параллельно.</p>
       <div id="account-list" class="card-list"><div class="loading-card">Загружаю аккаунты…</div></div>
-      <div class="empty-card">Новый аккаунт можно подключить через команду /telethonaccounts в Утилботе. Здесь выбирается, какой из подключённых аккаунтов выполняет каждую функцию.</div>
+      <div class="empty-card">Новый аккаунт подключается командой /telethonaccounts в Утилботе. Нажми на аккаунт, затем открой «Группы» и настрой только его профиль.</div>
     </section>
     <section id="controls-panel" class="panel" aria-labelledby="controls-heading">
       <div class="section-heading"><div><span class="section-label">AGENT</span><h2 id="controls-heading">Общие функции</h2></div></div>
