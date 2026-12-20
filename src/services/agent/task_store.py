@@ -170,6 +170,14 @@ class AgentTaskStore:
     @staticmethod
     def claim_next(conn, lease_seconds: int = 3600) -> dict | None:
         now = time.time()
+        # Skip two writes, BEGIN and COMMIT when there is nothing to recover or run.
+        if not conn.execute(
+            """SELECT 1 FROM agent_tasks WHERE
+               (status='processing' AND lease_until<?) OR
+               (status='queued' AND task_type IN ('manual_question','archive_backfill') AND next_attempt_at<=?)
+               LIMIT 1""", (now, now),
+        ).fetchone():
+            return None
         # A worker that died while holding a lease leaves no long-lived task lock.
         conn.execute(
             """UPDATE agent_tasks SET status='failed', lease_until=NULL, lease_token=NULL,

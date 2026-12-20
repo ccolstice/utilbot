@@ -33,8 +33,8 @@ class HealthServer:
         app.router.add_get("/health", health)
         if self.bot is not None and self.settings is not None:
             MiniAppService(self.bot, self.settings).register(app)
-            if self.secretary_service is not None and self.agent_service is not None:
-                SecretaryMiniAppService(self.settings, self.secretary_service, self.agent_service).register(app)
+        if self.secretary_service is not None and self.agent_service is not None:
+            SecretaryMiniAppService(self.settings, self.secretary_service, self.agent_service).register(app)
 
         self._runner = web.AppRunner(app)
         await self._runner.setup()

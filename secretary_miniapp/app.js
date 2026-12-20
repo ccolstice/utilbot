@@ -64,7 +64,9 @@
   }
   function renderAccounts() {
     $("accounts-count").textContent = `${state.accounts.filter(a=>a.enabled).length}/${state.accounts.length}`;
-    if (!state.accounts.length) { $("account-list").innerHTML = '<div class="empty-card">Не найден подключённый Telegram-аккаунт. Подключи основной через /telethonpoc, дополнительные — через /telethonaccounts в Утилботе.</div>'; return; }
+    const locationLabel = state.agent?.account_commands_here ? "в Secretary" : "в Утилботе";
+    $("account-location").textContent = locationLabel;
+    if (!state.accounts.length) { $("account-list").innerHTML = '<div class="empty-card">Подключи основной аккаунт командой /telethonpoc ' + locationLabel + '.</div>'; return; }
     $("account-list").innerHTML = state.accounts.map(a=>{
       const id=Number(a.telegram_user_id), active=id===Number(state.selectedAccountId);
       const label=a.primary?`⭐ Основной · ${a.name}`:`@${a.username||a.name} · ${id}`;

@@ -12,6 +12,17 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_REMINDER_RETRY_MINUTES = 5
 
+# Writes may run in asyncio.to_thread. Signal the sole local reminder worker
+# only after commit so it sees the new deadline even if it is currently idle.
+_schedule_loop: asyncio.AbstractEventLoop | None = None
+_schedule_changed = asyncio.Event()
+
+
+def wake_reminders() -> None:
+    loop = _schedule_loop
+    if loop is not None and not loop.is_closed():
+        loop.call_soon_threadsafe(_schedule_changed.set)
+
 
 def _now_str() -> str:
     return datetime.utcnow().replace(microsecond=0).isoformat(sep=" ")
@@ -61,6 +72,7 @@ class ReminderService:
             ),
         )
         conn.commit()
+        wake_reminders()
         row = conn.execute(
             """
             SELECT *
@@ -196,6 +208,7 @@ class ReminderService:
             (_now_str(), user_id, reminder_id),
         )
         conn.commit()
+        wake_reminders()
         row = conn.execute(
             """
             SELECT *
@@ -239,6 +252,7 @@ class ReminderService:
             (new_due.replace(microsecond=0).isoformat(sep=" "), user_id, reminder_id),
         )
         conn.commit()
+        wake_reminders()
         row = conn.execute(
             """
             SELECT *
@@ -268,6 +282,7 @@ class ReminderService:
             (due_at.replace(microsecond=0).isoformat(sep=" "), user_id, reminder_id),
         )
         conn.commit()
+        wake_reminders()
         row = conn.execute(
             """
             SELECT *
@@ -355,6 +370,7 @@ class ReminderService:
             (next_due.replace(microsecond=0).isoformat(sep=" "), repeat_minutes, reminder_id),
         )
         conn.commit()
+        wake_reminders()
         row = conn.execute(
             """
             SELECT *
@@ -462,10 +478,36 @@ class ReminderService:
         await asyncio.to_thread(remove)
 
 
+def _reminder_schedule():
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            """SELECT MIN(MAX(due_at, COALESCE(next_retry_at, due_at))) AS deadline
+               FROM reminders WHERE status='pending'"""
+        ).fetchone()
+    finally:
+        conn.close()
+    if not row or not row["deadline"]:
+        return [], 300.0
+    delay = (datetime.fromisoformat(row["deadline"]) - datetime.utcnow()).total_seconds()
+    if delay > 0:
+        return [], min(300.0, max(1.0, delay))
+    return ReminderService.due_reminders(), 0.0
+
+
 async def reminder_worker(bot, interval_seconds: int = 30):
+    global _schedule_loop
+    _schedule_loop = asyncio.get_running_loop()
     while True:
+        _schedule_changed.clear()
         try:
-            due = await asyncio.to_thread(ReminderService.due_reminders)
+            due, delay = await asyncio.to_thread(_reminder_schedule)
+            if delay:
+                try:
+                    await asyncio.wait_for(_schedule_changed.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    pass
+                continue
         except Exception:
             logger.exception("Reminder worker could not load due reminders")
             await asyncio.sleep(interval_seconds)

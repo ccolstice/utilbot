@@ -67,12 +67,20 @@ class Settings:
     telethon_api_hash: str
     agent_session_encryption_key: str
     groq_api_key: str
+    bot_role: str = "combined"
 
 
 def get_settings() -> Settings:
     bot_token = os.getenv("BOT_TOKEN", "").strip()
-    if not bot_token:
+    role = os.getenv("BOT_ROLE", "combined").strip().lower()
+    if role not in {"combined", "utilbot", "secretary"}:
+        raise RuntimeError("BOT_ROLE must be combined, utilbot or secretary")
+    if role != "secretary" and not bot_token:
         raise RuntimeError("BOT_TOKEN is not set")
+
+    if (role != "combined" and os.getenv("RENDER") and
+            os.getenv("DATABASE_BACKEND", "sqlite").strip().lower() != "turso"):
+        raise RuntimeError("Split Render services require DATABASE_BACKEND=turso to use the existing shared database.")
 
     db_path = Path(os.getenv("DATABASE_PATH", "data/bot.sqlite3"))
     if os.getenv("DATABASE_BACKEND", "sqlite").strip().lower() == "sqlite":
@@ -83,6 +91,15 @@ def get_settings() -> Settings:
     owner_user_ids = _parse_ids(os.getenv("OWNER_USER_IDS"))
     secretary_bot_token = os.getenv("SECRETARY_BOT_TOKEN", "").strip()
     secretary_owner_user_id = _env_int("SECRETARY_OWNER_USER_ID", 0)
+    if role == "utilbot":
+        secretary_bot_token = ""
+        secretary_owner_user_id = 0
+    elif role == "secretary":
+        if not secretary_bot_token:
+            raise RuntimeError("BOT_ROLE=secretary requires SECRETARY_BOT_TOKEN")
+        bot_token = ""
+        owner_user_ids = {secretary_owner_user_id}
+        allowed_user_ids = set()
     if secretary_bot_token and secretary_owner_user_id <= 0:
         raise RuntimeError("SECRETARY_BOT_TOKEN requires SECRETARY_OWNER_USER_ID.")
     chatgpt_ocr_url = os.getenv("CHATGPT_OCR_URL", "").strip().rstrip("/")
@@ -99,6 +116,13 @@ def get_settings() -> Settings:
     telethon_api_id = _env_int("TELETHON_API_ID", 0)
     telethon_api_hash = os.getenv("TELETHON_API_HASH", "").strip()
     agent_session_encryption_key = os.getenv("AGENT_SESSION_ENCRYPTION_KEY", "").strip()
+    if role == "utilbot":
+        agent_enabled = agent_allow_replies = agent_allow_reactions = False
+        secretary_agent_poc_enabled = telethon_readonly_poc_enabled = False
+        chatgpt_agent_url = chatgpt_agent_token = agent_session_encryption_key = telethon_api_hash = ""
+        telethon_api_id = 0
+    if role == "secretary":
+        chatgpt_ocr_url = chatgpt_ocr_token = ""
     if telethon_readonly_poc_enabled:
         if secretary_owner_user_id <= 0:
             raise RuntimeError("TELETHON_READONLY_POC_ENABLED requires SECRETARY_OWNER_USER_ID.")
@@ -128,6 +152,7 @@ def get_settings() -> Settings:
         )
 
     return Settings(
+        bot_role=role,
         bot_token=bot_token,
         secretary_bot_token=secretary_bot_token,
         secretary_owner_user_id=secretary_owner_user_id,

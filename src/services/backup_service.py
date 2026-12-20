@@ -145,14 +145,17 @@ class BackupService:
         )
 
         sent = False
+        file_id = None
         for chat_id in recipients:
             try:
-                await bot.send_document(
+                result = await bot.send_document(
                     chat_id,
-                    document=FSInputFile(path),
+                    document=file_id or FSInputFile(path),
                     caption=caption,
                 )
                 sent = True
+                # Telegram can deliver this same backup to other recipients by ID.
+                file_id = getattr(getattr(result, "document", None), "file_id", None) or file_id
             except Exception:
                 logger.exception("Failed to send backup to %s", chat_id)
 
