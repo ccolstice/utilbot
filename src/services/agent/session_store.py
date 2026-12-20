@@ -337,6 +337,35 @@ class AgentSessionStore:
             conn.close()
 
     @staticmethod
+    def monitor_account_ids(owner_user_id: int) -> set[int]:
+        """Only identities needed by the supervisor, including legacy primary sessions."""
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                """SELECT telegram_user_id FROM agent_telegram_accounts
+                   WHERE owner_user_id=? AND (enabled=1 OR telegram_user_id=?)
+                   UNION SELECT telegram_user_id FROM agent_telegram_sessions WHERE owner_user_id=?""",
+                (owner_user_id, owner_user_id, owner_user_id),
+            ).fetchall()
+            return {int(row["telegram_user_id"]) for row in rows}
+        finally:
+            conn.close()
+
+    @staticmethod
+    def monitor_modes(owner_user_id: int, account_id: int) -> dict[int, tuple[str, bool]]:
+        conn = get_connection()
+        try:
+            rows = conn.execute(
+                """SELECT peer_id, archive_mode, auto_analysis, auto_memory FROM agent_account_groups
+                   WHERE owner_user_id=? AND account_user_id=? AND enabled=1 AND monitor_enabled=1""",
+                (owner_user_id, account_id),
+            ).fetchall()
+            return {int(row["peer_id"]): (str(row["archive_mode"] or "none"),
+                    bool(row["auto_analysis"] or row["auto_memory"])) for row in rows}
+        finally:
+            conn.close()
+
+    @staticmethod
     def list_telegram_accounts(owner_user_id: int) -> list[dict[str, object]]:
         owner_user_id = int(owner_user_id)
         conn = get_connection()
@@ -1259,6 +1288,14 @@ class AgentSessionStore:
         now = time.time()
         conn = get_connection()
         try:
+            # Avoid starting a remote write transaction for an empty queue.
+            if not conn.execute(
+                """SELECT 1 FROM agent_account_inbox WHERE account_user_id=?
+                   AND ((reaction_status='queued' AND (reaction_next_at IS NULL OR reaction_next_at<=?))
+                     OR (reaction_status='sending' AND received_at<?)) LIMIT 1""",
+                (account_id, now, now - 600),
+            ).fetchone():
+                return []
             conn.execute(
                 "UPDATE agent_account_inbox SET reaction_status='uncertain' WHERE account_user_id=? AND reaction_status='sending' AND received_at<?",
                 (account_id, now - 600),
@@ -1413,11 +1450,13 @@ class AgentSessionStore:
             ).fetchone()
             now = time.time()
             max_message_id = 0
-            settings = conn.execute(
-                "SELECT key,value FROM agent_account_settings WHERE owner_user_id=? AND account_user_id=? AND key IN (?, ?, ?)",
-                (int(owner_user_id), account_id, "agent_reaction_target_user_id",
-                 "agent_reaction_target_enabled", "agent_reaction_owner_enabled"),
-            ).fetchall()
+            settings = []
+            if queue_automatic_actions and queue_reactions:
+                settings = conn.execute(
+                    "SELECT key,value FROM agent_account_settings WHERE owner_user_id=? AND account_user_id=? AND key IN (?, ?, ?)",
+                    (int(owner_user_id), account_id, "agent_reaction_target_user_id",
+                     "agent_reaction_target_enabled", "agent_reaction_owner_enabled"),
+                ).fetchall()
             reaction_settings = {str(row["key"]): str(row["value"]) for row in settings}
             try:
                 target_sender_id = int(reaction_settings.get("agent_reaction_target_user_id", ""))
@@ -1529,6 +1568,14 @@ class AgentSessionStore:
         day_key = datetime.now(timezone.utc).strftime("%Y%m%d")
         conn = get_connection()
         try:
+            if not conn.execute(
+                """SELECT 1 FROM agent_account_inbox WHERE account_user_id=? AND
+                   ((analysis_status='queued' AND received_at<=?)
+                     OR (analysis_status='processing' AND received_at<?)
+                     OR (analysis_status='deferred' AND analysis_reason LIKE 'budget:%' AND analysis_reason<>?))
+                   LIMIT 1""", (account_id, now - 15, now - 600, f"budget:{day_key}"),
+            ).fetchone():
+                return []
             conn.execute(
                 "UPDATE agent_account_inbox SET analysis_status='queued', analysis_reason=NULL "
                 "WHERE account_user_id=? AND analysis_status='deferred' AND analysis_reason LIKE 'budget:%' AND analysis_reason<>?",

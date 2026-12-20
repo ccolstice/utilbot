@@ -97,6 +97,11 @@ def get_connection():
             import turso_serverless
         except ImportError as exc:
             raise RuntimeError("Turso driver is missing. Rebuild the deployment with requirements.txt.") from exc
+        split = os.getenv("BOT_ROLE", "").strip().lower() in {"utilbot", "secretary"}
+        keepalive = os.getenv("TURSO_HTTP_KEEPALIVE", "1" if split else "0").strip().lower()
+        if keepalive in {"1", "true", "yes", "on"}:
+            from src.db.turso_http import connect
+            return _TursoConnection(connect(url, token))
         return _TursoConnection(turso_serverless.connect(url, auth_token=token))
     conn = sqlite3.connect(DATABASE_FILE)
     conn.row_factory = sqlite3.Row

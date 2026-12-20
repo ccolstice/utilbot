@@ -91,6 +91,7 @@ class TelethonReadonlyPoc:
         self._operation_lock = asyncio.Lock()
         self._monitor_config_wakeups: set[asyncio.Event] = set()
         self._monitor_account_tasks: dict[int, asyncio.Task] = {}
+        self._accounts_changed = asyncio.Event()
         self._digest_leader_account_id: int | None = None
         self._reaction_preferences_version = 0
         self._monitor_configuration_version = 0
@@ -344,6 +345,7 @@ class TelethonReadonlyPoc:
                 if not linked:
                     self._client = None
             raise
+        self._accounts_changed.set()
         label = " ".join(part for part in (user.first_name, user.last_name) if part)
         await bot.send_message(
             chat_id,
@@ -653,6 +655,7 @@ class TelethonReadonlyPoc:
                 self._client_account_ids.clear()
                 self._dialogs_by_account.clear()
                 await asyncio.to_thread(AgentSessionStore.delete_session, owner_id)
+                self._accounts_changed.set()
                 await asyncio.to_thread(AgentSessionStore.clear_all_agent_data, owner_id)
         return {
             "deleted_archive_messages": deleted, "session_revoked": session_revoked,
@@ -670,6 +673,7 @@ class TelethonReadonlyPoc:
                 self._client_account_ids.clear()
                 self._dialogs_by_account.clear()
                 await asyncio.to_thread(AgentSessionStore.delete_session, owner_id)
+                self._accounts_changed.set()
         return {"session_revoked": session_revoked, "session_was_authorized": session_was_authorized}
 
     async def _revoke_all_telegram_sessions(self, owner_id: int) -> tuple[bool, bool]:
@@ -2055,17 +2059,21 @@ class TelethonReadonlyPoc:
             logger.warning("Group mute deletion failed peer_id=%s error=%s", peer_id, type(exc).__name__)
             return False
 
+    def _profile_stopped(self, task: asyncio.Task) -> None:
+        if not task.cancelled():
+            error = task.exception()
+            logger.warning("Account monitor stopped (%s)", type(error).__name__ if error else "returned")
+            asyncio.get_running_loop().call_later(30, self._accounts_changed.set)
+
     async def monitor_selected_groups(self) -> None:
         """Run one isolated monitor for each enabled Telegram account profile."""
         owner_id = int(self._settings.secretary_owner_user_id)
         try:
             while True:
                 try:
-                    rows = await asyncio.to_thread(AgentSessionStore.list_telegram_accounts, owner_id)
-                    enabled_ids = {
-                        int(row["telegram_user_id"]) for row in rows
-                        if int(row["telegram_user_id"]) == owner_id or bool(row.get("enabled", 1))
-                    }
+                    self._accounts_changed.clear()
+                    refresh_after = 300
+                    enabled_ids = await asyncio.to_thread(AgentSessionStore.monitor_account_ids, owner_id)
                     self._digest_leader_account_id = min(enabled_ids) if enabled_ids else None
                     for account_id, task in list(self._monitor_account_tasks.items()):
                         if account_id not in enabled_ids:
@@ -2078,13 +2086,16 @@ class TelethonReadonlyPoc:
                                 self._monitor_account_profile(owner_id, account_id),
                                 name=f"secretary-monitor-{account_id}",
                             )
+                            self._monitor_account_tasks[account_id].add_done_callback(self._profile_stopped)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     logger.warning("Account profile monitor supervisor failed (%s)", type(exc).__name__)
-                # Account list changes are rare. Avoid polling Turso more often
-                # than needed; profile configuration itself wakes each worker.
-                await asyncio.sleep(30)
+                    refresh_after = 30
+                try:
+                    await asyncio.wait_for(self._accounts_changed.wait(), timeout=refresh_after)
+                except asyncio.TimeoutError:
+                    pass
         finally:
             tasks = list(self._monitor_account_tasks.values())
             self._monitor_account_tasks.clear()
@@ -2112,8 +2123,6 @@ class TelethonReadonlyPoc:
         reaction_preferences: dict[str, Any] = {}
         desired_ids: set[int] = set()
         archive_config: dict[str, Any] | None = None
-        archive_modes: dict[int, str] = {}
-        group_action_modes: dict[int, dict[str, bool]] = {}
         analysis_active = False
         archive_active = False
         digest_enabled = False
@@ -2125,33 +2134,30 @@ class TelethonReadonlyPoc:
         next_queue_maintenance_at = 0.0
         next_digest_check_at = 0.0
         analysis_due_at: float | None = None
+        last_analysis_arrival = 0.0
         while True:
             try:
                 loop_time = asyncio.get_running_loop().time()
                 current_configuration_version = self._monitor_configuration_version
-                if (loop_time - config_refresh_at >= 300
-                        or loaded_configuration_version != current_configuration_version):
+                refresh_config = (loop_time - config_refresh_at >= 300
+                                  or loaded_configuration_version != current_configuration_version)
+                if refresh_config:
                     emergency_stop = await asyncio.to_thread(AgentSessionStore.emergency_stopped)
-                    desired_ids = await asyncio.to_thread(AgentSessionStore.monitoring_chat_ids, owner_id, account_id)
+                    modes = await asyncio.to_thread(AgentSessionStore.monitor_modes, owner_id, account_id)
+                    desired_ids = set(modes)
                     reaction_preferences = await asyncio.to_thread(AgentSessionStore.reaction_preferences, owner_id, account_id)
                     archive_config = await asyncio.to_thread(AgentArchiveStore.get_config, owner_id)
                     digest_enabled = await asyncio.to_thread(AgentSessionStore.scheduled_summaries_enabled)
-                    archive_modes = await asyncio.to_thread(AgentSessionStore.archive_modes, owner_id, account_id)
-                    group_action_modes = await asyncio.to_thread(AgentSessionStore.group_action_modes, owner_id, account_id)
-                    analysis_active = any(
-                        group_action_modes.get(peer_id, {}).get("auto_analysis")
-                        or group_action_modes.get(peer_id, {}).get("auto_memory")
-                        or archive_modes.get(peer_id) == "important"
-                        for peer_id in desired_ids
-                    )
-                    archive_active = any(archive_modes.get(peer_id, "none") in {"all", "important"}
-                                         for peer_id in desired_ids)
-                    if analysis_active and self._settings.chatgpt_agent_url and self._settings.chatgpt_agent_token:
-                        analysis_due_at = loop_time + 15
+                    analysis_active = any(analyze or mode == "important" for mode, analyze in modes.values())
+                    archive_active = any(mode in {"all", "important"} for mode, _ in modes.values())
+                    if not analysis_active:
+                        analysis_due_at = None
                     config_refresh_at = loop_time
                     loaded_configuration_version = current_configuration_version
                     loaded_reaction_preferences_version = self._reaction_preferences_version
-                    reactions_active = bool(reaction_preferences.get("target_enabled") or reaction_preferences.get("owner_enabled"))
+                    reactions_active = self._settings.agent_allow_reactions and bool(
+                        reaction_preferences.get("target_enabled") or reaction_preferences.get("owner_enabled")
+                    )
                     if reactions_active:
                         reactions_disabled_cleared = False
                     elif not reactions_disabled_cleared:
@@ -2176,7 +2182,9 @@ class TelethonReadonlyPoc:
                 if loaded_reaction_preferences_version != current_preferences_version:
                     reaction_preferences = await asyncio.to_thread(AgentSessionStore.reaction_preferences, owner_id, account_id)
                     loaded_reaction_preferences_version = current_preferences_version
-                reactions_active = bool(reaction_preferences.get("target_enabled") or reaction_preferences.get("owner_enabled"))
+                reactions_active = self._settings.agent_allow_reactions and bool(
+                    reaction_preferences.get("target_enabled") or reaction_preferences.get("owner_enabled")
+                )
                 archive_chat_id = int(archive_config["archive_chat_id"]) if archive_config else None
                 if archive_config:
                     desired_ids.discard(archive_chat_id)
@@ -2226,7 +2234,10 @@ class TelethonReadonlyPoc:
                     handler = None
                     handler_client = None
                     monitored_ids.clear()
-                if not await self._ensure_owner_session(client):
+                # A connected, already verified client is bound to this account.
+                # Revalidate when attaching a handler or reconnecting.
+                verify_session = handler is None or reconnected or refresh_config or desired_ids != monitored_ids
+                if verify_session and not await self._ensure_owner_session(client):
                     if handler:
                         (handler_client or client).remove_event_handler(handler)
                         handler = None
@@ -2295,7 +2306,7 @@ class TelethonReadonlyPoc:
                             bool(reaction_preferences.get("owner_enabled"))
                             and (is_outgoing or sender_id == int(account_id))
                         )
-                        if not watched_group and not target_message and not owner_message:
+                        if not watched_group and not (reactions_active and (target_message or owner_message)):
                             return
                         media_type = (
                             "photo" if message.photo else "video" if message.video else
@@ -2351,23 +2362,36 @@ class TelethonReadonlyPoc:
                     await asyncio.sleep(3)
                 monitor_wakeup.clear()
                 has_new_work = bool(pending_metadata)
+                reaction_due = False
                 if pending_metadata:
                     batches: dict[int, list[dict[str, Any]]] = {}
                     while pending_metadata:
                         peer_id, metadata = pending_metadata.popleft()
                         batches.setdefault(peer_id, []).append(metadata)
                     for peer_id, messages in batches.items():
+                        may_react = self._settings.agent_allow_reactions and reactions_active and any(
+                            (item.get("is_outgoing") and reaction_preferences.get("owner_enabled"))
+                            or (reaction_preferences.get("target_enabled")
+                                and item.get("sender_id") == reaction_preferences.get("target_user_id"))
+                            or (reaction_preferences.get("owner_enabled") and item.get("sender_id") == account_id)
+                            for item in messages
+                        )
+                        reaction_due = reaction_due or may_react
                         await asyncio.to_thread(
                             AgentSessionStore.record_incoming_batch, owner_id, peer_id, messages,
                             advance_cursor=peer_id not in catchup_remaining,
-                            queue_reactions=self._settings.agent_allow_reactions and self._settings.agent_enabled,
+                            queue_reactions=may_react,
                             account_user_id=account_id,
                         )
-                    if analysis_active and self._settings.chatgpt_agent_url and self._settings.chatgpt_agent_token:
+                    if (analysis_active and self._settings.chatgpt_agent_url and self._settings.chatgpt_agent_token
+                            and any(peer in modes and (modes[peer][1] or modes[peer][0] == "important")
+                                    for peer in batches)):
                         # The database keeps a 15-second batching window. Wake at
                         # that exact eligibility point instead of sleeping up to
                         # another full 30-second monitor interval.
-                        analysis_due_at = asyncio.get_running_loop().time() + 16
+                        last_analysis_arrival = asyncio.get_running_loop().time()
+                        if analysis_due_at is None:
+                            analysis_due_at = last_analysis_arrival + 16
 
                 # Restart/overflow catch-up is processed in bounded pages. Keep
                 # the group pending when a page is full so a large backlog is
@@ -2444,7 +2468,7 @@ class TelethonReadonlyPoc:
                 analysis_due = analysis_due_at is not None and current_loop_time >= analysis_due_at
                 maintenance_due = current_loop_time >= next_queue_maintenance_at
                 if has_new_work or maintenance_due or analysis_due:
-                    if reactions_active:
+                    if reactions_active and (reaction_due or maintenance_due):
                         await self.process_reaction_batch(owner_id, account_id)
                     if archive_config and archive_active:
                         candidates = await asyncio.to_thread(AgentSessionStore.pending_archive_messages, owner_id, 3, account_id)
@@ -2466,13 +2490,17 @@ class TelethonReadonlyPoc:
                                     )
                             except Exception as exc:
                                 logger.warning("Agent archive worker item failed (%s)", type(exc).__name__)
-                    if analysis_active and self._settings.chatgpt_agent_url and self._settings.chatgpt_agent_token:
+                    if (analysis_active and (analysis_due or maintenance_due)
+                            and self._settings.chatgpt_agent_url and self._settings.chatgpt_agent_token):
                         more_analysis = await self.process_analysis_batch(owner_id, account_id)
                         if more_analysis:
                             analysis_due_at = asyncio.get_running_loop().time() + 0.1
                         elif analysis_due:
-                            analysis_due_at = None
-                    next_queue_maintenance_at = loop_time + 60
+                            # A later burst may still be inside the debounce window.
+                            eligible_at = last_analysis_arrival + 16
+                            analysis_due_at = eligible_at if eligible_at > current_loop_time else None
+                    if maintenance_due:
+                        next_queue_maintenance_at = current_loop_time + 60
                     if (digest_enabled and account_id == self._digest_leader_account_id
                             and loop_time >= next_digest_check_at):
                         await self.process_daily_digest(owner_id)
@@ -2500,13 +2528,16 @@ class TelethonReadonlyPoc:
                 await client.disconnect()
             except Exception as exc:
                 logger.info("Linked Telegram account disconnect failed (%s)", type(exc).__name__)
+        self._accounts_changed.set()
         return disabled
 
     async def enable_linked_account(self, account_user_id: int) -> bool:
-        return await asyncio.to_thread(
+        enabled = await asyncio.to_thread(
             AgentSessionStore.set_linked_account_enabled,
             self._settings.secretary_owner_user_id, int(account_user_id), True,
         )
+        self._accounts_changed.set()
+        return enabled
 
     def account_connected(self, account_user_id: int) -> bool:
         account_user_id = int(account_user_id)
@@ -2525,9 +2556,11 @@ class TelethonReadonlyPoc:
                 logger.info("Expired linked Telegram account disconnect failed (%s)", type(exc).__name__)
             self._account_clients.pop(account_user_id, None)
             self._client_account_ids.pop(id(client), None)
-            return await asyncio.to_thread(
+            removed = await asyncio.to_thread(
                 AgentSessionStore.remove_linked_account, owner_id, account_user_id,
             )
+            self._accounts_changed.set()
+            return removed
         if await self._ensure_owner_session(client):
             if not await client.log_out():
                 raise RuntimeError("Telegram не подтвердил отзыв сессии; аккаунт и настройки сохранены.")
@@ -2536,6 +2569,7 @@ class TelethonReadonlyPoc:
         )
         self._account_clients.pop(account_user_id, None)
         self._client_account_ids.pop(id(client), None)
+        self._accounts_changed.set()
         return removed
 
     async def close(self) -> None:

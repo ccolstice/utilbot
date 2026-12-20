@@ -41,6 +41,7 @@ from aiogram.types import (
     MenuButtonCommands,
     Message,
     ReplyParameters,
+    Update,
 )
 from dotenv import load_dotenv
 
@@ -66,7 +67,7 @@ from src.keyboards.vault_keyboard import (
 from src.services.vault_service import VaultService
 from src.handlers.reminders import router as reminders_router, show_reminders_page
 from src.handlers.knowledge import router as knowledge_router, _show_favorites_page
-from src.services.reminder_service import reminder_worker
+from src.services.reminder_service import reminder_worker, wake_reminders
 from src.services.backup_service import BackupService, backup_worker
 from src.services.google_drive_service import GoogleDriveService
 from src.services.health_server import HealthServer
@@ -106,9 +107,12 @@ if settings.enable_file_log:
     file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     logging.getLogger().addHandler(file_handler)
 
-bot = Bot(token=BOT_TOKEN)
+# In secretary-only mode this client is used for account administration.
+# Only SecretaryService polls that token.
+bot = Bot(token=settings.secretary_bot_token if settings.bot_role == "secretary" else BOT_TOKEN)
 telethon_readonly_poc = TelethonReadonlyPoc(settings)
 dp = Dispatcher()
+account_dp = dp if settings.bot_role == "combined" else Dispatcher(disable_fsm=True)
 dp.message.filter(WhitelistFilter(settings))
 dp.callback_query.filter(WhitelistFilter(settings))
 dp.inline_query.filter(WhitelistFilter(settings))
@@ -1946,7 +1950,8 @@ async def help_handler(message: Message):
         "/drive_backup — сохранить снимок базы в Google Drive.\n"
         "/drive_backups — список копий Drive и восстановление.\n"
         "/status — проверить состояние и дату последнего снимка.\n"
-        "/telethonaccounts — подключить до 10 аккаунтов и открыть отдельный профиль каждого.",
+        + ("/telethonaccounts — подключить до 10 аккаунтов и открыть отдельный профиль каждого."
+           if settings.bot_role == "combined" else "Управление Telegram-аккаунтами — в Secretary."),
         reply_markup=main_menu_keyboard(),
     )
 
@@ -1973,7 +1978,7 @@ async def status_command_handler(message: Message):
     await render_menu_panel(message, text, reply_markup=main_menu_keyboard())
 
 
-@dp.message(Command("agentpoc"))
+@account_dp.message(Command("agentpoc"))
 async def agent_function_poc_handler(message: Message):
     if (
         message.chat.type != "private"
@@ -2057,7 +2062,7 @@ async def _show_telethon_groups(target: Message | CallbackQuery, page: int = 0) 
         await target.answer(text, reply_markup=keyboard)
 
 
-@dp.message(Command("telethonpoc"))
+@account_dp.message(Command("telethonpoc"))
 async def telethon_readonly_poc_handler(message: Message):
     if not _is_telethon_poc_owner(message):
         return
@@ -2099,7 +2104,7 @@ class Telethon2FAPasswordFilter(Filter):
         )
 
 
-@dp.message(Telethon2FAPasswordFilter())
+@account_dp.message(Telethon2FAPasswordFilter())
 async def telethon_2fa_password_handler(message: Message):
     user = message.from_user
     if user is None or message.text is None:
@@ -2120,7 +2125,7 @@ async def telethon_2fa_password_handler(message: Message):
     password = None
 
 
-@dp.callback_query(F.data.startswith("telethonpoc:"))
+@account_dp.callback_query(F.data.startswith("telethonpoc:"))
 async def telethon_readonly_poc_callback(callback: CallbackQuery):
     if not _is_telethon_poc_owner(callback):
         await callback.answer("Нет доступа", show_alert=True)
@@ -2172,8 +2177,9 @@ async def telethon_readonly_poc_callback(callback: CallbackQuery):
                 chat_id,
                 title,
             )
+            telethon_readonly_poc.wake_monitor_for_config_change()
             await callback.message.answer(
-                "✅ Группа добавлена в список для следующих этапов. Автоматический мониторинг пока выключен."
+                "✅ Группа добавлена в список агента. Автоматический мониторинг пока выключен."
                 if selected else
                 "Группа удалена из списка агента."
             )
@@ -2224,14 +2230,14 @@ async def _show_telethon_accounts(target: Message | CallbackQuery) -> None:
         await target.answer(text, reply_markup=markup)
 
 
-@dp.message(Command("telethonaccounts"))
+@account_dp.message(Command("telethonaccounts"))
 async def telethon_accounts_command(message: Message):
     if not _is_telethon_poc_owner(message):
         return
     await _show_telethon_accounts(message)
 
 
-@dp.callback_query(F.data.startswith("telethonaccounts:"))
+@account_dp.callback_query(F.data.startswith("telethonaccounts:"))
 async def telethon_accounts_callback(callback: CallbackQuery):
     if not _is_telethon_poc_owner(callback):
         await callback.answer("Нет доступа", show_alert=True)
@@ -2330,7 +2336,7 @@ async def telethon_accounts_callback(callback: CallbackQuery):
         await callback.message.answer(f"❌ Не удалось выполнить действие ({type(exc).__name__}).")
 
 
-@dp.message(Command("telethonpocstop"))
+@account_dp.message(Command("telethonpocstop"))
 async def telethon_readonly_poc_stop_handler(message: Message):
     if not _is_telethon_poc_owner(message):
         return
@@ -2338,8 +2344,20 @@ async def telethon_readonly_poc_stop_handler(message: Message):
         AgentSessionStore.disable_all_monitoring,
         settings.secretary_owner_user_id,
     )
+    telethon_readonly_poc.wake_monitor_for_config_change()
     await telethon_readonly_poc.close()
     await message.answer("Соединение и мониторинг остановлены; сохранённая сессия осталась в Turso. Мониторинг можно снова включить в Secretary → Агент → Группы.")
+
+
+if settings.bot_role == "utilbot":
+    @dp.message(Command("telethonaccounts", "telethonpoc", "telethonpocstop", "agentpoc"))
+    async def secretary_command_moved(message: Message):
+        if message.chat.type == "private" and _is_owner(message.from_user.id):
+            await message.answer("Эта команда теперь доступна в личном чате с Secretary.")
+
+    @dp.callback_query(F.data.startswith("telethonaccounts:") | F.data.startswith("telethonpoc:"))
+    async def secretary_button_moved(callback: CallbackQuery):
+        await callback.answer("Открой /telethonaccounts в Secretary", show_alert=True)
 
 
 @dp.message(Command("backup"))
@@ -2393,6 +2411,7 @@ async def restore_command_handler(message: Message):
                 raise ValueError("Файл не похож на полноценную базу этого бота")
 
             restore_from_sqlite_snapshot(restore_path)
+            wake_reminders()
         finally:
             source.close()
 
@@ -2516,6 +2535,7 @@ async def drive_restore_confirm_handler(callback: CallbackQuery):
             if not integrity or integrity[0] != "ok" or not required.issubset(tables):
                 raise ValueError("Файл не похож на полноценную базу этого бота")
             restore_from_sqlite_snapshot(restore_path)
+            wake_reminders()
         finally:
             source.close()
         init_db()
@@ -4307,13 +4327,70 @@ async def go_home_handler(callback: CallbackQuery, state: FSMContext):
     await show_home(callback)
 
 
+_account_checks: dict[str, asyncio.Task] = {}
+
+
+async def _dispatch_account_update(update: dict):
+    try:
+        event = Update.model_validate(update, context={"bot": bot})
+        await account_dp.feed_update(bot, event)
+    except Exception as exc:
+        # Keep account administration payloads out of the durable failure queue.
+        logging.warning("Secretary account command failed (%s)", type(exc).__name__)
+        with suppress(Exception):
+            await bot.send_message(settings.secretary_owner_user_id, "Не удалось выполнить команду аккаунта. Повтори позже.")
+
+
+async def _secretary_account_update(update: dict) -> bool:
+    # Feed only the existing owner-only admin handlers. Ordinary messages,
+    # Business updates and group commands stay in Secretary's own dispatcher.
+    query = update.get("callback_query")
+    message = (query or {}).get("message") if query else update.get("message")
+    if not message or (message.get("chat") or {}).get("type") != "private":
+        return False
+    sender = (query or message).get("from") or {}
+    if sender.get("id") != settings.secretary_owner_user_id:
+        return False
+    check = None
+    if query:
+        data = str(query.get("data") or "")
+        if not data.startswith(("telethonpoc:", "telethonaccounts:")):
+            return False
+        if data.startswith("telethonpoc:listen:"):
+            check = "listen"
+    else:
+        text = message.get("text") or ""
+        command = text.partition(" ")[0].partition("@")[0]
+        if not text or (command not in {"/telethonpoc", "/telethonaccounts", "/telethonpocstop", "/agentpoc"}
+                        and not telethon_readonly_poc.waiting_for_2fa_password(sender["id"], message["chat"]["id"])):
+            return False
+        if command == "/agentpoc":
+            check = "agentpoc"
+    # Secretary polls sequentially. A two-minute listener or model call must
+    # not block Business messages, cancellation or the emergency stop.
+    if check:
+        previous = _account_checks.get(check)
+        if previous is None or previous.done():
+            _account_checks[check] = asyncio.create_task(_dispatch_account_update(update))
+        elif query:
+            with suppress(Exception):
+                await bot.answer_callback_query(query["id"], text="Проверка уже идёт")
+    else:
+        await _dispatch_account_update(update)
+    return True
+
+
 async def main():
     global health_server
+    logging.info("Starting BOT_ROLE=%s database=%s", settings.bot_role, DATABASE_BACKEND)
     init_db()
-    await _restore_pending_media_groups()
+    run_utilbot = settings.bot_role != "secretary"
+    if run_utilbot:
+        await _restore_pending_media_groups()
     secretary_service = (
         SecretaryService(
             settings,
+            account_update_handler=_secretary_account_update if not run_utilbot else None,
             agent_question_handler=_secretary_agent_question,
             agent_groups_handler=_secretary_agent_groups,
             agent_group_toggle_handler=_secretary_agent_toggle_group,
@@ -4344,85 +4421,75 @@ async def main():
         telethon_readonly_poc.set_notification_sender(secretary_service.send_agent_notification)
         telethon_readonly_poc.set_action_proposal_sender(secretary_service.send_agent_action_proposal)
 
-    try:
-        webhook = await bot.get_webhook_info()
-        if webhook.url:
-            logging.warning("A webhook is configured; removing it before starting long polling")
-            await bot.delete_webhook(drop_pending_updates=False)
-        await bot.set_my_commands([
-            BotCommand(command="start", description="Открыть личный архив"),
-            BotCommand(command="help", description="Помощь"),
-            BotCommand(command="backup", description="Сделать резервную копию"),
-            BotCommand(command="restore", description="Восстановить базу из ответа"),
-            BotCommand(command="drive_backup", description="Копия базы в Google Drive"),
-            BotCommand(command="drive_backups", description="Копии и восстановление из Drive"),
-            BotCommand(command="status", description="Состояние бота и резервных копий"),
-            BotCommand(command="telethonaccounts", description="Аккаунты и назначения Secretary Agent"),
-        ])
-        await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
-    except Exception:
-        logging.exception("Could not configure Telegram command menu")
+    if run_utilbot:
+        try:
+            webhook = await bot.get_webhook_info()
+            if webhook.url:
+                logging.warning("A webhook is configured; removing it before starting long polling")
+                await bot.delete_webhook(drop_pending_updates=False)
+            await bot.set_my_commands([
+                BotCommand(command="start", description="Открыть личный архив"),
+                BotCommand(command="help", description="Помощь"),
+                BotCommand(command="backup", description="Сделать резервную копию"),
+                BotCommand(command="restore", description="Восстановить базу из ответа"),
+                BotCommand(command="drive_backup", description="Копия базы в Google Drive"),
+                BotCommand(command="drive_backups", description="Копии и восстановление из Drive"),
+                BotCommand(command="status", description="Состояние бота и резервных копий"),
+                *([BotCommand(command="telethonaccounts", description="Аккаунты и назначения Secretary Agent")]
+                  if settings.bot_role == "combined" else []),
+            ])
+            await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+        except Exception:
+            logging.exception("Could not configure Telegram command menu")
 
     health_server = HealthServer(
-        host=settings.host, port=settings.port, bot=bot, settings=settings,
+        host=settings.host, port=settings.port, bot=bot if run_utilbot else None, settings=settings,
         secretary_service=secretary_service, agent_service=telethon_readonly_poc,
     )
     await health_server.start()
 
-    reminder_task = asyncio.create_task(reminder_worker(bot))
-    rss_task = asyncio.create_task(rss_feed_worker())
-    backup_task = asyncio.create_task(
-        backup_worker(
-            bot,
-            backup_recipients,
-            interval_seconds=settings.backup_interval_hours * 3600,
-        )
-    )
-    agent_monitor_task = None
-    secretary_task = asyncio.create_task(secretary_service.run()) if secretary_service else None
-    if settings.agent_enabled and settings.telethon_readonly_poc_enabled:
-        agent_monitor_task = asyncio.create_task(
-            telethon_readonly_poc.monitor_selected_groups(),
-            name="secretary-agent-telegram-monitor",
-        )
-    if secretary_task:
-        def log_secretary_failure(task: asyncio.Task):
-            if task.cancelled():
-                return
-            error = task.exception()
-            if error:
-                logging.error("Secretary bot stopped: %s", error,
-                              exc_info=(type(error), error, error.__traceback__))
-        secretary_task.add_done_callback(log_secretary_failure)
-
-    logging.info("Starting Telegram polling for %d allowed user IDs...", len(effective_allowed_user_ids(settings)))
+    workers = []
     try:
-        await dp.start_polling(bot)
-    finally:
-        await telethon_readonly_poc.close()
-        reminder_task.cancel()
-        rss_task.cancel()
-        backup_task.cancel()
-        if agent_monitor_task:
-            agent_monitor_task.cancel()
-        if secretary_task:
-            secretary_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await reminder_task
-        with suppress(asyncio.CancelledError):
-            await rss_task
-        with suppress(asyncio.CancelledError):
-            await backup_task
-        if agent_monitor_task:
-            with suppress(asyncio.CancelledError):
-                await agent_monitor_task
-        if secretary_task:
-            with suppress(asyncio.CancelledError, Exception):
+        if run_utilbot:
+            workers.extend([
+                asyncio.create_task(reminder_worker(bot)),
+                asyncio.create_task(rss_feed_worker()),
+                asyncio.create_task(backup_worker(
+                    bot, backup_recipients, interval_seconds=settings.backup_interval_hours * 3600,
+                )),
+            ])
+        if settings.agent_enabled and settings.telethon_readonly_poc_enabled:
+            workers.append(asyncio.create_task(
+                telethon_readonly_poc.monitor_selected_groups(), name="secretary-agent-telegram-monitor",
+            ))
+        if secretary_service:
+            secretary_task = asyncio.create_task(secretary_service.run(), name="secretary-poller")
+            workers.append(secretary_task)
+            if not run_utilbot:
                 await secretary_task
+                raise RuntimeError("Secretary polling stopped. Check for a duplicate poller or webhook.")
+            secretary_task.add_done_callback(_log_secretary_exit)
+        if run_utilbot:
+            logging.info("Starting Telegram polling for %d allowed user IDs...", len(effective_allowed_user_ids(settings)))
+            await dp.start_polling(bot, polling_timeout=45)
+    finally:
+        workers.extend(_account_checks.values())
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        await telethon_readonly_poc.close()
+        if not run_utilbot:
+            await bot.session.close()
         if health_server is not None:
             with suppress(Exception):
                 await health_server.stop()
             health_server = None
+
+
+def _log_secretary_exit(task: asyncio.Task):
+    if not task.cancelled():
+        error = task.exception()
+        logging.error("Secretary polling stopped (%s)", type(error).__name__ if error else "returned")
 
 
 def run():

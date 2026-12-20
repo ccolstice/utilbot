@@ -109,13 +109,14 @@ class AgentClient:
             "tools": tools,
             "reasoning_effort": reasoning_effort,
         }
-        request_bytes = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        request_bytes = len(body)
         timeout = aiohttp.ClientTimeout(total=self.timeout_seconds, connect=15)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.post(
                 self.url,
-                headers={"Authorization": f"Bearer {self.token}"},
-                json=payload,
+                headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+                data=body,
                 allow_redirects=False,
             ) as response:
                 if response.content_length is not None and response.content_length > self.MAX_RESPONSE_BYTES:

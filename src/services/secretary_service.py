@@ -137,7 +137,9 @@ class SecretaryService:
                  agent_reject_action_handler=None, agent_reaction_candidates_handler=None,
                  agent_reaction_preferences_changed_handler=None,
                  agent_account_feature_validate_handler=None,
-                 agent_account_feature_changed_handler=None):
+                 agent_account_feature_changed_handler=None, account_update_handler=None):
+        self.account_update_handler = account_update_handler
+        self.account_location = "в этом чате" if account_update_handler else "в Утилботе"
         self.settings = settings
         self.token = settings.secretary_bot_token
         self.owner_id = settings.secretary_owner_user_id
@@ -394,11 +396,17 @@ class SecretaryService:
         task.add_done_callback(self.background_tasks.discard)
         return task
 
-    async def _save_offset(self, update_id: int):
-        await self._db(lambda conn: conn.execute(
-            "INSERT INTO secretary_meta(key, value) VALUES('last_update_id', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(update_id),)
-        ))
+    async def _save_offset(self, update_id: int, *, success: bool):
+        # Acknowledge and clear a recovered failure in one transaction. Keep
+        # dead letters available for explicit retry after advancing the offset.
+        def acknowledge(conn):
+            if success:
+                conn.execute("DELETE FROM secretary_update_failures WHERE update_id=?", (update_id,))
+            conn.execute(
+                "INSERT INTO secretary_meta(key, value) VALUES('last_update_id', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(update_id),)
+            )
+        await self._db(acknowledge)
 
     async def _record_update_failure(self, update: dict[str, Any], error: Exception) -> int:
         update_id = int(update.get("update_id") or 0)
@@ -788,7 +796,7 @@ class SecretaryService:
     async def _agent_accounts(self, chat_id: int, message_id: int | None = None):
         accounts = await asyncio.to_thread(AgentSessionStore.list_telegram_accounts, self.owner_id)
         if not accounts:
-            text = "Telegram-аккаунты не подключены. Подключи основной через /telethonpoc, затем дополнительные через /telethonaccounts в Утилботе."
+            text = f"Telegram-аккаунты не подключены. Подключи основной через /telethonpoc, затем дополнительные через /telethonaccounts {self.account_location}."
             await self._render_control_panel(chat_id, text, [[{"text": "⬅️ Агент", "callback_data": "agent:menu"}]], message_id)
             return
         rows = []
@@ -803,7 +811,7 @@ class SecretaryService:
         rows.append([{"text": "⬅️ Агент", "callback_data": "agent:menu"}])
         await self._render_control_panel(
             chat_id,
-            "👤 Telegram-аккаунты\n\nВыбери аккаунт, чтобы открыть его отдельный профиль. Новые аккаунты подключаются через /telethonaccounts в Утилботе.",
+            f"👤 Telegram-аккаунты\n\nВыбери аккаунт, чтобы открыть его отдельный профиль. Новые аккаунты подключаются через /telethonaccounts {self.account_location}.",
             rows, message_id,
         )
 
@@ -815,7 +823,7 @@ class SecretaryService:
             return
         primary = bool(account.get("primary"))
         if not primary and not bool(account.get("enabled", 1)):
-            await self._render_control_panel(chat_id, "Этот аккаунт выключен. Включи его через /telethonaccounts в Утилботе.",
+            await self._render_control_panel(chat_id, f"Этот аккаунт выключен. Включи его через /telethonaccounts {self.account_location}.",
                 [[{"text": "⬅️ К аккаунтам", "callback_data": "agent:accounts"}]], message_id)
             return
         account_id = await asyncio.to_thread(
@@ -2826,6 +2834,8 @@ class SecretaryService:
         }))
 
     async def _handle_update(self, update: dict[str, Any]):
+        if self.account_update_handler and await self.account_update_handler(update):
+            return
         if update.get("business_connection"):
             connection = update["business_connection"]
             connection_id = str(connection.get("id") or "")
@@ -3243,6 +3253,7 @@ class SecretaryService:
                 raise
             except Exception:
                 logger.exception("Secretary scheduler iteration failed")
+                await asyncio.sleep(10)
             # Timed actions schedule their own next_at. A fixed one-second sleep
             # here made every .type character wait an extra second.
 
@@ -3265,6 +3276,11 @@ class SecretaryService:
             ("setMyCommands", {"commands": [
                 {"command": "start", "description": "Открыть секретаря"},
                 {"command": "agent", "description": "Secretary Agent"},
+                *([
+                    {"command": "telethonaccounts", "description": "Аккаунты Secretary"},
+                    {"command": "telethonpoc", "description": "Подключить Telegram или открыть группы"},
+                    {"command": "telethonpocstop", "description": "Остановить мониторинг"},
+                ] if self.account_update_handler else []),
                 {"command": "agentremember", "description": "Сохранить заметку в памяти агента"},
                 {"command": "agentinterests", "description": "Настроить интересы агента"},
                 {"command": "chats", "description": "Выбрать чат"},
@@ -3291,18 +3307,19 @@ class SecretaryService:
             try:
                 if time.time() - self.last_history_cleanup >= 24 * 60 * 60:
                     await self._prune_history()
-                params: dict[str, Any] = {"timeout": 25, "allowed_updates": [
+                params: dict[str, Any] = {"timeout": 45, "allowed_updates": [
                     "message", "callback_query", "business_connection", "business_message", "edited_business_message",
                     "deleted_business_messages",
                 ]}
                 if offset is not None:
                     params["offset"] = offset
-                updates = await self._api("getUpdates", params, timeout=40)
+                updates = await self._api("getUpdates", params, timeout=60)
                 for update in updates or []:
                     update_id = int(update.get("update_id", 0))
+                    success = False
                     try:
                         await self._handle_update(update)
-                        await self._clear_update_failure(update_id)
+                        success = True
                     except asyncio.CancelledError:
                         raise
                     except Exception as error:
@@ -3318,7 +3335,7 @@ class SecretaryService:
                         ))
                         logger.error("Secretary update moved to durable failure queue update_id=%s attempts=%s",
                                      update_id, attempts)
-                    await self._save_offset(update_id)
+                    await self._save_offset(update_id, success=success)
                     offset = update_id + 1
             except asyncio.CancelledError:
                 raise

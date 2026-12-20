@@ -122,6 +122,7 @@ class SecretaryMiniAppService:
                          for row in accounts],
             "selected_account_id": account_id,
             "agent": {"enabled": bool(self.agent.enabled),
+                      "account_commands_here": getattr(self.settings, "bot_role", "combined") == "secretary",
                       "analysis_enabled": bool(self.settings.agent_enabled),
                       "emergency_stop": await asyncio.to_thread(AgentSessionStore.emergency_stopped),
                       "summaries_enabled": digest_enabled,
