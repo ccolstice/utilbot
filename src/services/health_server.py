@@ -18,6 +18,7 @@ class HealthServer:
         self.settings = settings
         self.secretary_service = secretary_service
         self.agent_service = agent_service
+        self.secretary_mini_app_service: SecretaryMiniAppService | None = None
         self._runner: web.AppRunner | None = None
 
     async def start(self) -> None:
@@ -32,9 +33,17 @@ class HealthServer:
         app.router.add_get("/", root)
         app.router.add_get("/health", health)
         if self.bot is not None and self.settings is not None:
-            MiniAppService(self.bot, self.settings).register(app)
+            vault = MiniAppService(self.bot, self.settings)
+            vault.register(app)
+        else:
+            vault = None
         if self.secretary_service is not None and self.agent_service is not None:
-            SecretaryMiniAppService(self.settings, self.secretary_service, self.agent_service).register(app)
+            self.secretary_mini_app_service = SecretaryMiniAppService(
+                self.settings, self.secretary_service, self.agent_service, vault=vault,
+            )
+            self.secretary_mini_app_service.register(app)
+        elif vault is not None and getattr(self.settings, "bot_role", "") == "utilbot":
+            SecretaryMiniAppService(self.settings, None, None, vault=vault).register_vault(app)
 
         self._runner = web.AppRunner(app)
         await self._runner.setup()

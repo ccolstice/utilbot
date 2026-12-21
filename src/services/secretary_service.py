@@ -3277,6 +3277,8 @@ class SecretaryService:
                 {"command": "start", "description": "Открыть секретаря"},
                 {"command": "agent", "description": "Secretary Agent"},
                 *([
+                    {"command": "pair_device", "description": "Привязать c.c.gram"},
+                    {"command": "unpair_devices", "description": "Отключить устройства"},
                     {"command": "telethonaccounts", "description": "Аккаунты Secretary"},
                     {"command": "telethonpoc", "description": "Подключить Telegram или открыть группы"},
                     {"command": "telethonpocstop", "description": "Остановить мониторинг"},
@@ -3371,6 +3373,7 @@ class SecretaryService:
             while True:
                 try:
                     me = await self._api("getMe")
+                    self.public_bot_username = me.get("username") or ""
                     logger.info("Secretary bot started username=@%s owner_id=%s", me.get("username"), self.owner_id)
                     await self._poll(offset)
                 except asyncio.CancelledError:

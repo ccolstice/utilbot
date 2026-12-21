@@ -814,6 +814,9 @@ def init_db():
     CREATE INDEX IF NOT EXISTS idx_vault_items_user_created
         ON vault_items(user_id, created_at);
 
+    CREATE INDEX IF NOT EXISTS idx_vault_items_user_page
+        ON vault_items(user_id, id DESC);
+
     CREATE INDEX IF NOT EXISTS idx_vault_items_user_state
         ON vault_items(user_id, item_state, id DESC);
 

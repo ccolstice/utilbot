@@ -32,7 +32,7 @@ class AgentClientTests(unittest.IsolatedAsyncioTestCase):
         await site.start()
         try:
             port = site._server.sockets[0].getsockname()[1]
-            client = AgentClient(f"http://127.0.0.1:{port}/internal/agent/respond", "unit-test-token")
+            client = AgentClient(f"http://127.0.0.1:{port}/internal/agent/respond", "unit-test-token", request_budget_enabled=True)
             with patch("src.services.agent.agent_client.AgentRequestBudget.reserve", return_value=True):
                 result = await client.respond(
                     user_id=123456,

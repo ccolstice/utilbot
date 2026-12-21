@@ -753,15 +753,32 @@ class MiniAppService:
             image_index = int(body.get("index", 0)) if isinstance(body, dict) else 0
         except (ValueError, TypeError, json.JSONDecodeError):
             raise web.HTTPBadRequest(text="Некорректный номер картинки.")
+        text = await self.recognize_photo(user_id, item_id, image_index)
+        return web.json_response({"text": text, "image_index": image_index}, headers={"Cache-Control": "no-store"})
+
+    async def recognize_photo(self, user_id: int, item_id: int, image_index: int, *, only_empty=False) -> str:
+        if not is_owner_user(user_id, self.settings):
+            raise web.HTTPForbidden(text="Распознавание доступно только владельцу.")
+        if getattr(self, "_ocr_busy", False):
+            raise web.HTTPConflict(text="Уже распознаю фотографию. Дождись результата.")
+        self._ocr_busy = True
+        try:
+            return await self._recognize_photo(user_id, item_id, image_index, only_empty)
+        finally:
+            self._ocr_busy = False
+
+    async def _recognize_photo(self, user_id: int, item_id: int, image_index: int, only_empty: bool) -> str:
         if image_index < 0:
             raise web.HTTPBadRequest(text="Некорректный номер картинки.")
         row = await self._db(lambda conn: conn.execute(
-                "SELECT telegram_file_id, media_group_json, kind, mime_type, file_name FROM vault_items WHERE user_id = ? AND id = ?",
+                "SELECT telegram_file_id, media_group_json, kind, mime_type, file_name, ocr_pending_text FROM vault_items WHERE user_id = ? AND id = ?",
                 (user_id, item_id),
             ).fetchone())
         media_group = _media_group(row) if row else []
         if not row or image_index >= len(media_group):
             raise web.HTTPNotFound(text="Фото не найдено.")
+        if only_empty and row["ocr_pending_text"]:
+            raise web.HTTPConflict(text="Сначала открой предыдущий результат и сохрани или отклони его.")
         media = media_group[image_index]
         is_image = media.get("kind") == "photo" or (media.get("kind") == "document" and media.get("mime_type") in {"image/jpeg", "image/png", "image/webp"})
         if not is_image:
@@ -775,10 +792,12 @@ class MiniAppService:
         except Exception as exc:
             logger.warning("Mini App OCR failed for user=%s item=%s (%s)", user_id, item_id, type(exc).__name__)
             raise web.HTTPBadGateway(text="Не удалось распознать текст. Попробуй ещё раз.")
-        proposed = await asyncio.to_thread(VaultService.propose_item_ocr, user_id, item_id, text, image_index)
+        text = text.strip()[:20_000]
+        proposed = await asyncio.to_thread(VaultService.propose_item_ocr, user_id, item_id, text, image_index,
+                                           only_empty=only_empty)
         if not proposed:
-            raise web.HTTPNotFound(text="Материал не найден.")
-        return web.json_response({"text": text, "image_index": image_index}, headers={"Cache-Control": "no-store"})
+            raise web.HTTPConflict(text="Материал изменился. Открой его заново.")
+        return text
 
     async def accept_ocr(self, request: web.Request) -> web.Response:
         user_id = self._authenticated_user_id(request)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 from datetime import datetime, timedelta
 from typing import Iterable
 
@@ -699,15 +700,19 @@ class VaultService:
         return row
 
     @staticmethod
-    def propose_item_ocr(user_id: int, item_id: int, text: str, image_index: int) -> bool:
+    def ocr_revision(text: str, index: int) -> str:
+        return hashlib.sha256(f"{index}:{text}".encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def propose_item_ocr(user_id: int, item_id: int, text: str, image_index: int, *, only_empty: bool = False) -> bool:
         text = str(text or "").strip()[:20_000]
         if not text:
             return False
         conn = get_connection()
         cursor = conn.execute(
             """UPDATE vault_items SET ocr_pending_text = ?, ocr_pending_image_index = ?
-               WHERE user_id = ? AND id = ?""",
-            (text, max(0, int(image_index)), user_id, item_id),
+               WHERE user_id = ? AND id = ? AND (?=0 OR coalesce(ocr_pending_text,'')='')""",
+            (text, max(0, int(image_index)), user_id, item_id, int(only_empty)),
         )
         conn.commit()
         changed = cursor.rowcount > 0
@@ -715,7 +720,7 @@ class VaultService:
         return changed
 
     @staticmethod
-    def accept_item_ocr(user_id: int, item_id: int):
+    def accept_item_ocr(user_id: int, item_id: int, *, revision: str | None = None):
         conn = get_connection()
         row = conn.execute(
             "SELECT * FROM vault_items WHERE user_id = ? AND id = ?",
@@ -731,19 +736,25 @@ class VaultService:
         except (TypeError, ValueError, json.JSONDecodeError):
             results = {}
         image_index = max(0, int(row["ocr_pending_image_index"] or 0))
+        if revision is not None and revision != VaultService.ocr_revision(row["ocr_pending_text"], image_index):
+            conn.close()
+            return None
         results[str(image_index)] = str(row["ocr_pending_text"]).strip()[:20_000]
         combined = "\n\n".join(
             f"Фото {int(index) + 1}:\n{value}"
             for index, value in sorted(results.items(), key=lambda entry: int(entry[0]))
             if str(value).strip()
         )[:40_000]
-        conn.execute(
+        cursor = conn.execute(
             """UPDATE vault_items SET ocr_text = ?, ocr_results_json = ?,
                       ocr_pending_text = NULL, ocr_pending_image_index = NULL
-               WHERE user_id = ? AND id = ?""",
-            (combined, json.dumps(results, ensure_ascii=False), user_id, item_id),
+               WHERE user_id = ? AND id = ? AND ocr_pending_text=? AND coalesce(ocr_pending_image_index,0)=?""",
+            (combined, json.dumps(results, ensure_ascii=False), user_id, item_id, row["ocr_pending_text"], image_index),
         )
         conn.commit()
+        if not cursor.rowcount:
+            conn.close()
+            return None
         updated = conn.execute(
             "SELECT * FROM vault_items WHERE user_id = ? AND id = ?",
             (user_id, item_id),
@@ -752,14 +763,30 @@ class VaultService:
         return updated
 
     @staticmethod
-    def cancel_item_ocr(user_id: int, item_id: int):
+    def cancel_item_ocr(user_id: int, item_id: int, *, revision: str | None = None):
         conn = get_connection()
-        conn.execute(
+        params = [user_id, item_id]
+        guard = ""
+        if revision is not None:
+            row = conn.execute("SELECT ocr_pending_text,ocr_pending_image_index FROM vault_items WHERE user_id=? AND id=?",
+                               (user_id, item_id)).fetchone()
+            if not row or not row["ocr_pending_text"]:
+                conn.close()
+                return None
+            index = int(row["ocr_pending_image_index"] or 0)
+            if revision != VaultService.ocr_revision(row["ocr_pending_text"], index):
+                conn.close()
+                return None
+            guard = " AND ocr_pending_text=? AND coalesce(ocr_pending_image_index,0)=?"
+            params.extend((row["ocr_pending_text"], index))
+        cursor = conn.execute(
             """UPDATE vault_items SET ocr_pending_text = NULL, ocr_pending_image_index = NULL
-               WHERE user_id = ? AND id = ?""",
-            (user_id, item_id),
+               WHERE user_id = ? AND id = ?""" + guard, tuple(params),
         )
         conn.commit()
+        if revision is not None and not cursor.rowcount:
+            conn.close()
+            return None
         row = conn.execute(
             "SELECT * FROM vault_items WHERE user_id = ? AND id = ?",
             (user_id, item_id),
