@@ -58,6 +58,8 @@ class SecretaryMiniAppService:
         # of returning a misleading 404.
         app.router.add_post("/api/secretary/groups/{chat_id:-?\\d+}", self.set_group_feature)
         app.router.add_post("/api/secretary/reactions", self.set_reactions)
+        app.router.add_post("/api/secretary/reactions/profile", self.set_reaction_profile)
+        app.router.add_get("/api/secretary/reactions/profile", self.get_reaction_profile)
         app.router.add_post("/api/secretary/accounts/select", self.select_account_profile)
         app.router.add_post("/api/secretary/agent-control", self.set_agent_control)
         app.router.add_get("/api/secretary/tasks", self.list_tasks)
@@ -346,6 +348,30 @@ class SecretaryMiniAppService:
              "selected": int(chat_id) in selected_ids, "monitor_enabled": bool(monitoring)}
             for chat_id, title, selected, monitoring in groups
         ]})
+
+    async def get_reaction_profile(self, request: web.Request) -> web.Response:
+        owner = await self._authenticate(request)
+        try:
+            account = await asyncio.to_thread(AgentSessionStore.validate_profile_account, owner,
+                                              int(request.query["account_id"]))
+        except (ValueError, KeyError, OverflowError):
+            raise web.HTTPBadRequest(text="Выбранный Telegram-аккаунт недоступен.")
+        prefs = await asyncio.to_thread(AgentSessionStore.reaction_preferences, owner, account)
+        return self._no_store({"account_id": account, "reactions": prefs})
+
+    async def set_reaction_profile(self, request: web.Request) -> web.Response:
+        owner = await self._authenticate(request)
+        body = await self._json_body(request)
+        try:
+            changed = await asyncio.to_thread(
+                AgentSessionStore.save_reaction_profile, owner, body,
+                self.settings.agent_enabled and self.settings.agent_allow_reactions,
+            )
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc))
+        if changed:
+            self.secretary.agent_reaction_preferences_changed_handler()
+        return self._no_store({"ok": True, "changed": changed})
 
     async def set_reactions(self, request: web.Request) -> web.Response:
         owner_id = await self._authenticate(request)
