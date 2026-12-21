@@ -38,7 +38,7 @@ class FakeTelethon:
     async def selected_groups(self):
         return [{"chat_id": -1001, "title": "Выбранная группа"}]
 
-    async def search_archived_group_messages(self, query, limit, offset=0):
+    async def search_archived_group_messages(self, query, limit, offset=0, *, peer_id=None):
         self.archive_search = (query, limit, offset)
         return {"messages": [{"message_id": 7, "text": "архивный фрагмент"}]}
 

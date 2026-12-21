@@ -23,7 +23,11 @@ class AgentDataDeletionTests(unittest.TestCase):
             created_at REAL DEFAULT 0, updated_at REAL DEFAULT 0);
           CREATE TABLE agent_memory_refs (scope_type TEXT, scope_key TEXT, archive_chat_id INTEGER,
             archive_message_id INTEGER);
-          CREATE TABLE agent_inbox (peer_id INTEGER, message_id INTEGER);
+          CREATE TABLE agent_account_inbox (account_user_id INTEGER DEFAULT 7, peer_id INTEGER, message_id INTEGER);
+          CREATE TABLE agent_account_groups (owner_user_id INTEGER, account_user_id INTEGER, peer_id INTEGER, title TEXT, updated_at REAL);
+          CREATE TABLE agent_account_settings (owner_user_id INTEGER);
+          CREATE TABLE agent_action_circuit_breakers (owner_user_id INTEGER, account_user_id INTEGER, peer_id INTEGER);
+          INSERT INTO agent_account_groups VALUES (7,7,1001,'Группа 1',1),(7,7,1002,'Группа 2',1);
           CREATE TABLE agent_digests (owner_user_id INTEGER, peer_id INTEGER);
           CREATE TABLE agent_tasks (owner_user_id INTEGER, task_type TEXT, scope_peer_id INTEGER,
             status TEXT, lease_until REAL, lease_token TEXT, updated_at REAL);
@@ -32,7 +36,7 @@ class AgentDataDeletionTests(unittest.TestCase):
           CREATE TABLE agent_groups (owner_user_id INTEGER, peer_id INTEGER);
           CREATE TABLE agent_archive_config (owner_user_id INTEGER);
           CREATE TABLE agent_ai_requests (owner_user_id INTEGER);
-          CREATE TABLE agent_telegram_sessions (owner_user_id INTEGER);
+          CREATE TABLE agent_telegram_sessions (owner_user_id INTEGER, telegram_user_id INTEGER);
           CREATE TABLE agent_telegram_accounts (owner_user_id INTEGER, telegram_user_id INTEGER);
           CREATE TABLE agent_account_features (owner_user_id INTEGER, feature TEXT, telegram_user_id INTEGER);
           CREATE TABLE agent_settings (key TEXT PRIMARY KEY, value TEXT, updated_at REAL);
@@ -46,8 +50,8 @@ class AgentDataDeletionTests(unittest.TestCase):
           INSERT INTO agent_memory_refs VALUES ('group', '1001', 9001, 201);
           INSERT INTO agent_memory_refs VALUES ('topic', '1001:topic', 9001, 202);
           INSERT INTO agent_memory_refs VALUES ('topic', '10010:topic', 9001, 203);
-          INSERT INTO agent_inbox VALUES (1001, 10);
-          INSERT INTO agent_inbox VALUES (1002, 12);
+          INSERT INTO agent_account_inbox VALUES (7,1001, 10);
+          INSERT INTO agent_account_inbox VALUES (7,1002, 12);
           INSERT INTO agent_digests VALUES (7, 1001);
           INSERT INTO agent_digests VALUES (7, 1002);
           INSERT INTO agent_tasks VALUES (7, 'archive_backfill', 1001, 'queued', NULL, NULL, 0);
@@ -58,7 +62,7 @@ class AgentDataDeletionTests(unittest.TestCase):
           INSERT INTO agent_groups VALUES (7, 1001);
           INSERT INTO agent_archive_config VALUES (7);
           INSERT INTO agent_ai_requests VALUES (7);
-          INSERT INTO agent_telegram_sessions VALUES (7);
+          INSERT INTO agent_telegram_sessions VALUES (7,7);
           INSERT INTO agent_settings VALUES ('agent_owner_interests', 'x', 0);
           INSERT INTO agent_settings VALUES ('unrelated', 'y', 0);
           INSERT INTO agent_worker_state VALUES ('agent_monitor');
@@ -145,7 +149,7 @@ class AgentDataDeletionTests(unittest.TestCase):
         AgentSessionStore.clear_group_data(7, 1001)
         conn = self._connect()
         try:
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM agent_inbox WHERE peer_id=1001").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM agent_account_inbox WHERE peer_id=1001").fetchone()[0], 0)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM agent_digests WHERE peer_id=1001").fetchone()[0], 0)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM agent_tasks WHERE task_type='archive_backfill'").fetchone()[0], 0)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM agent_selected_chats").fetchone()[0], 2)
@@ -157,7 +161,7 @@ class AgentDataDeletionTests(unittest.TestCase):
         AgentSessionStore.clear_all_agent_data(7)
         conn = self._connect()
         try:
-            for table in ("agent_archive_refs", "agent_memory_refs", "agent_inbox", "agent_tasks",
+            for table in ("agent_archive_refs", "agent_memory_refs", "agent_account_inbox", "agent_tasks",
                           "agent_actions", "agent_selected_chats", "agent_groups", "agent_ai_requests",
                           "agent_telegram_sessions", "agent_telegram_accounts", "agent_account_features"):
                 self.assertEqual(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0, table)

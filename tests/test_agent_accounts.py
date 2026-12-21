@@ -16,6 +16,8 @@ class AgentAccountsTests(unittest.TestCase):
         self.path = Path(self.temp_dir.name) / "accounts.sqlite3"
         conn = sqlite3.connect(self.path)
         conn.executescript("""
+          CREATE TABLE agent_settings (key TEXT PRIMARY KEY, value TEXT, updated_at REAL);
+          CREATE TABLE agent_account_settings (owner_user_id INTEGER, account_user_id INTEGER, key TEXT, value TEXT, updated_at REAL, PRIMARY KEY(owner_user_id,account_user_id,key));
           CREATE TABLE agent_telegram_sessions (
             owner_user_id INTEGER PRIMARY KEY, telegram_user_id INTEGER NOT NULL,
             telegram_username TEXT, encrypted_session TEXT NOT NULL, updated_at REAL NOT NULL

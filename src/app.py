@@ -1978,6 +1978,35 @@ async def status_command_handler(message: Message):
     await render_menu_panel(message, text, reply_markup=main_menu_keyboard())
 
 
+@account_dp.message(Command("pair_device"))
+async def pair_device_command_handler(message: Message):
+    if (message.from_user is None or message.chat.type != "private"
+            or int(message.from_user.id) != int(settings.secretary_owner_user_id)):
+        return
+    service = health_server.secretary_mini_app_service if health_server else None
+    if service is None:
+        await message.answer("Подключение приложения временно недоступно.")
+        return
+    code = await service.issue_native_pair_code(int(message.from_user.id))
+    await message.answer(
+        "Код привязки Android-клиента (действует 5 минут, одноразовый):\n\n"
+        f"{code}\n\nСкопируй этот ответ и вставь в c.c.gram → Личные инструменты → Секретарь. Код никому не пересылай."
+    )
+
+
+@account_dp.message(Command("unpair_devices"))
+async def unpair_devices_command_handler(message: Message):
+    if (message.from_user is None or message.chat.type != "private"
+            or int(message.from_user.id) != int(settings.secretary_owner_user_id)):
+        return
+    service = health_server.secretary_mini_app_service if health_server else None
+    if service is None:
+        await message.answer("Подключение приложения временно недоступно.")
+        return
+    count = await service.revoke_all_native_devices(int(message.from_user.id))
+    await message.answer(f"Отключено устройств: {count}.")
+
+
 @account_dp.message(Command("agentpoc"))
 async def agent_function_poc_handler(message: Message):
     if (
@@ -4361,7 +4390,7 @@ async def _secretary_account_update(update: dict) -> bool:
     else:
         text = message.get("text") or ""
         command = text.partition(" ")[0].partition("@")[0]
-        if not text or (command not in {"/telethonpoc", "/telethonaccounts", "/telethonpocstop", "/agentpoc"}
+        if not text or (command not in {"/pair_device", "/unpair_devices", "/telethonpoc", "/telethonaccounts", "/telethonpocstop", "/agentpoc"}
                         and not telethon_readonly_poc.waiting_for_2fa_password(sender["id"], message["chat"]["id"])):
             return False
         if command == "/agentpoc":
@@ -4435,7 +4464,9 @@ async def main():
                 BotCommand(command="drive_backup", description="Копия базы в Google Drive"),
                 BotCommand(command="drive_backups", description="Копии и восстановление из Drive"),
                 BotCommand(command="status", description="Состояние бота и резервных копий"),
-                *([BotCommand(command="telethonaccounts", description="Аккаунты и назначения Secretary Agent")]
+                *([BotCommand(command="pair_device", description="Привязать приложение"),
+                   BotCommand(command="unpair_devices", description="Отключить устройства"),
+                   BotCommand(command="telethonaccounts", description="Аккаунты и назначения Secretary Agent")]
                   if settings.bot_role == "combined" else []),
             ])
             await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
