@@ -838,6 +838,68 @@ class AgentSessionStore:
             conn.close()
 
     @staticmethod
+    def save_reaction_profile(owner: int, body: dict, allowed: bool) -> bool:
+        account = body.get("account_id")
+        target = body.get("target_user_id", 0)
+        if (type(account) is not int or not 0 < account < 2**63 or type(target) is not int
+                or not 0 <= target < 2**63 or target == account):
+            raise ValueError("Проверь аккаунт и выбранного пользователя.")
+        updates = {"target_user_id": str(target or ""),
+                   "target_name": str(body.get("target_name") or "")[:100] if target else ""}
+        for rule in ("owner", "target"):
+            enabled = body.get(rule + "_enabled")
+            every = body.get(rule + "_every")
+            pool = body.get(rule + "_emojis", "")
+            if type(enabled) is not bool or type(every) is not int or not 1 <= every <= 20 or not isinstance(pool, str):
+                raise ValueError("Проверь правила и частоту реакций.")
+            if enabled and not allowed:
+                raise ValueError("Реакции отключены на сервере.")
+            if enabled and rule == "target" and not target:
+                raise ValueError("Сначала выбери пользователя.")
+            if enabled or pool.strip():
+                updates[rule + "_emojis"] = "\n".join(parse_reaction_emoji_list(pool))
+            updates[rule + "_enabled"] = "1" if enabled else "0"
+            updates[rule + "_every"] = str(every)
+
+        AgentSessionStore.validate_profile_account(owner, account)
+        conn = get_connection()
+        try:
+            old = {r["key"]: r["value"] for r in conn.execute(
+                "SELECT key,value FROM agent_account_settings WHERE owner_user_id=? AND account_user_id=?",
+                (owner, account)).fetchall()}
+            previous = int(old.get("agent_reaction_target_user_id") or 0)
+            if target and (previous != target or (body["target_enabled"] and old.get("agent_reaction_target_enabled") != "1")):
+                if not AgentSessionStore.is_recent_reaction_sender(owner, target, account):
+                    raise ValueError("Выбери недавнего участника группы этого аккаунта.")
+            now = time.time()
+            rows = [(owner, account, "agent_reaction_" + k, v, now) for k, v in updates.items()
+                    if old.get("agent_reaction_" + k) != v]
+            if not rows:
+                return False
+            cancel = []
+            if previous and (previous != target or (not body["target_enabled"] and old.get("agent_reaction_target_enabled") == "1")):
+                cancel.append(previous)
+            if not body["owner_enabled"] and old.get("agent_reaction_owner_enabled") == "1":
+                cancel.append(account)
+            if cancel:
+                conn.execute(
+                    "UPDATE agent_account_inbox SET reaction_status='off', reaction_next_at=NULL "
+                    "WHERE account_user_id=? AND reaction_status='queued' AND sender_id IN ("
+                    + ",".join("?" for _ in cancel) + ") AND peer_id IN "
+                    "(SELECT peer_id FROM agent_account_groups WHERE owner_user_id=? AND account_user_id=?)",
+                    (account, *cancel, owner, account))
+            conn.execute(
+                "INSERT INTO agent_account_settings(owner_user_id,account_user_id,key,value,updated_at) VALUES "
+                + ",".join("(?,?,?,?,?)" for _ in rows)
+                + " ON CONFLICT(owner_user_id,account_user_id,key) DO UPDATE SET "
+                  "value=excluded.value,updated_at=excluded.updated_at",
+                tuple(x for row in rows for x in row))
+            conn.commit()
+            return True
+        finally:
+            conn.close()
+
+    @staticmethod
     def set_reaction_emoji_pool(feature: str, emojis: tuple[str, ...] | None,
                                 owner_user_id: int, account_user_id: int | None = None) -> None:
         account_id = AgentSessionStore.profile_account_id(owner_user_id, account_user_id)

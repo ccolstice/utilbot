@@ -114,6 +114,40 @@ class NativeSplitTests(unittest.IsolatedAsyncioTestCase):
         second = await vault("list", value="ТЕСТОВАЯ",before=first["next_before"])
         self.assertEqual([x["id"] for x in second["items"]], [note["id"]])
 
+    async def test_reaction_profile(self):
+        from src.db import database
+        self.enterContext(patch.object(database, "DATABASE_FILE", self.path))
+        self.enterContext(patch.object(database, "DATABASE_BACKEND", "sqlite"))
+        self.enterContext(patch("src.services.agent.session_store.get_connection", self.connect))
+        database.init_db()
+        await self.db(lambda c: c.execute(
+            "INSERT INTO agent_telegram_sessions VALUES (43,43,NULL,'test',0)"))
+        changes = []
+        self.s.secretary.agent_reaction_preferences_changed_handler = lambda: changes.append(True)
+        self.s.settings.agent_enabled = self.s.settings.agent_allow_reactions = True
+        code = await self.s.issue_native_pair_code(43)
+        exchange = await self.secretary.post("/api/secretary/device/exchange", json={"code": code})
+        headers = {"Authorization": "Bearer " + (await exchange.json())["access_token"]}
+        path = "/api/secretary/reactions/profile"
+        data = dict(account_id=43, owner_enabled=True, owner_every=3, owner_emojis="🔥👍",
+                    target_enabled=False, target_every=1, target_user_id=0, target_emojis="")
+        async def save(**fields):
+            return await self.secretary.post(path, headers=headers, json={**data, **fields})
+        self.assertEqual((await self.secretary.post(path, json=data)).status, 401)
+        self.assertEqual((await save(account_id=44)).status, 400)
+        self.assertEqual((await save(target_enabled=True, target_user_id=44, target_emojis="👍")).status, 400)
+        self.assertTrue((await (await save()).json())["changed"])
+        self.assertFalse((await (await save()).json())["changed"])
+        self.assertEqual((await save(owner_every=21)).status, 400)
+        prefs = await self.secretary.get(path+"?account_id=43", headers=headers)
+        profile = (await prefs.json())["reactions"]
+        self.assertEqual(profile["owner_every"], 3)
+        self.assertEqual(profile["owner_emojis"], ["🔥", "👍"])
+        self.assertEqual(len(changes), 1)
+        self.s.settings.agent_enabled = False
+        self.assertEqual((await save()).status, 400)
+        self.assertEqual((await save(owner_enabled=False)).status, 200)
+
     async def test_unpair_invalidates_pending_code(self):
         code = await self.s.issue_native_pair_code(43)
         await self.s.revoke_all_native_devices(43)
