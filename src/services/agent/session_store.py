@@ -1352,14 +1352,20 @@ class AgentSessionStore:
         try:
             # Avoid starting a remote write transaction for an empty queue.
             if not conn.execute(
-                """SELECT 1 FROM agent_account_inbox WHERE account_user_id=?
-                   AND ((reaction_status='queued' AND (reaction_next_at IS NULL OR reaction_next_at<=?))
-                     OR (reaction_status='sending' AND received_at<?)) LIMIT 1""",
-                (account_id, now, now - 600),
+                # Separate index seeks in one request. A top-level OR can scan
+                # every stored message for this account even on an empty queue.
+                """SELECT 1 FROM agent_account_inbox
+                   WHERE account_user_id=? AND reaction_status='queued' AND reaction_next_at IS NULL
+                   UNION ALL SELECT 1 FROM agent_account_inbox
+                   WHERE account_user_id=? AND reaction_status='queued' AND reaction_next_at<=?
+                   UNION ALL SELECT 1 FROM agent_account_inbox
+                   WHERE account_user_id=? AND reaction_status='sending' AND COALESCE(reaction_started_at,received_at)<?
+                   LIMIT 1""",
+                (account_id, account_id, now, account_id, now - 600),
             ).fetchone():
                 return []
             conn.execute(
-                "UPDATE agent_account_inbox SET reaction_status='uncertain' WHERE account_user_id=? AND reaction_status='sending' AND received_at<?",
+                "UPDATE agent_account_inbox SET reaction_status='uncertain' WHERE account_user_id=? AND reaction_status='sending' AND COALESCE(reaction_started_at,received_at)<?",
                 (account_id, now - 600),
             )
             settings = conn.execute(
@@ -1413,8 +1419,8 @@ class AgentSessionStore:
                     continue
                 key = (int(row["peer_id"]), int(row["message_id"]))
                 cur = conn.execute(
-                    "UPDATE agent_account_inbox SET reaction_status='sending' WHERE account_user_id=? AND peer_id=? AND message_id=? AND reaction_status='queued'",
-                    (account_id, *key),
+                    "UPDATE agent_account_inbox SET reaction_status='sending', reaction_started_at=? WHERE account_user_id=? AND peer_id=? AND message_id=? AND reaction_status='queued'",
+                    (now, account_id, *key),
                 )
                 if cur.rowcount:
                     # Use a stable sequence among the configured emojis instead
@@ -1631,11 +1637,15 @@ class AgentSessionStore:
         conn = get_connection()
         try:
             if not conn.execute(
-                """SELECT 1 FROM agent_account_inbox WHERE account_user_id=? AND
-                   ((analysis_status='queued' AND received_at<=?)
-                     OR (analysis_status='processing' AND received_at<?)
-                     OR (analysis_status='deferred' AND analysis_reason LIKE 'budget:%' AND analysis_reason<>?))
-                   LIMIT 1""", (account_id, now - 15, now - 600, f"budget:{day_key}"),
+                # Keep account + status as an equality prefix on every seek.
+                """SELECT 1 FROM agent_account_inbox
+                   WHERE account_user_id=? AND analysis_status='queued' AND received_at<=?
+                   UNION ALL SELECT 1 FROM agent_account_inbox
+                   WHERE account_user_id=? AND analysis_status='processing' AND COALESCE(analysis_started_at,received_at)<?
+                   UNION ALL SELECT 1 FROM agent_account_inbox
+                   WHERE account_user_id=? AND analysis_status='deferred'
+                     AND analysis_reason LIKE 'budget:%' AND analysis_reason<>?
+                   LIMIT 1""", (account_id, now - 15, account_id, now - 600, account_id, f"budget:{day_key}"),
             ).fetchone():
                 return []
             conn.execute(
@@ -1645,7 +1655,7 @@ class AgentSessionStore:
             )
             conn.execute(
                 """UPDATE agent_account_inbox SET analysis_status='queued'
-                   WHERE account_user_id=? AND analysis_status='processing' AND received_at < ?""",
+                   WHERE account_user_id=? AND analysis_status='processing' AND COALESCE(analysis_started_at,received_at) < ?""",
                 (account_id, now - 600),
             )
             rows = conn.execute(
@@ -1660,8 +1670,8 @@ class AgentSessionStore:
             for row in rows:
                 peer_id, message_id = int(row["peer_id"]), int(row["message_id"])
                 cursor = conn.execute(
-                    "UPDATE agent_account_inbox SET analysis_status='processing' WHERE account_user_id=? AND peer_id=? AND message_id=? AND analysis_status='queued'",
-                    (account_id, peer_id, message_id),
+                    "UPDATE agent_account_inbox SET analysis_status='processing', analysis_started_at=? WHERE account_user_id=? AND peer_id=? AND message_id=? AND analysis_status='queued'",
+                    (now, account_id, peer_id, message_id),
                 )
                 if cursor.rowcount == 1:
                     claimed.append((peer_id, message_id))

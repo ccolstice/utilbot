@@ -117,7 +117,13 @@ def _column_exists(conn: sqlite3.Connection, table: str, column: str) -> bool:
 def _ensure_column(conn: sqlite3.Connection, table: str, column_sql: str):
     column_name = column_sql.split()[0]
     if not _column_exists(conn, table, column_name):
-        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column_sql}")
+        try:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column_sql}")
+        except Exception as exc:
+            # The two Render roles may initialize the same database concurrently.
+            # Only accept a verified duplicate, never swallow quota/network errors.
+            if "duplicate column name" not in str(exc).lower() or not _column_exists(conn, table, column_name):
+                raise
 
 
 def init_db():
@@ -673,6 +679,9 @@ def init_db():
             "ON CONFLICT(key) DO UPDATE SET value='1',updated_at=excluded.updated_at",
             (time.time(),),
         )
+    # Older in-flight work has NULL timestamps and keeps its original fallback.
+    _ensure_column(conn, "agent_account_inbox", "analysis_started_at REAL")
+    _ensure_column(conn, "agent_account_inbox", "reaction_started_at REAL")
     # The monitor polls these queues every few seconds. Without status-leading
     # indexes, each poll scans the entire inbox table and quickly exhausts
     # Turso's rows-read quota even when there is no queued work.
@@ -834,6 +843,10 @@ def init_db():
 
     CREATE INDEX IF NOT EXISTS idx_reminders_user_status_due_retry
         ON reminders(user_id, status, due_at, next_retry_at);
+
+    CREATE INDEX IF NOT EXISTS idx_reminders_pending_deadline
+        ON reminders(MAX(due_at, COALESCE(next_retry_at, due_at)))
+        WHERE status='pending';
 
     CREATE INDEX IF NOT EXISTS idx_collections_user_name
         ON collections(user_id, name);

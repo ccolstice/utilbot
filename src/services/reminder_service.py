@@ -303,12 +303,11 @@ class ReminderService:
             SELECT *
             FROM reminders
             WHERE status = 'pending'
-              AND due_at <= ?
-              AND (next_retry_at IS NULL OR next_retry_at <= ?)
+              AND MAX(due_at, COALESCE(next_retry_at, due_at)) <= ?
             ORDER BY due_at ASC
             LIMIT ?
             """,
-            (now, now, limit),
+            (now, limit),
         ).fetchall()
         conn.close()
         return rows
