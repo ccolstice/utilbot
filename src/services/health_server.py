@@ -28,7 +28,9 @@ class HealthServer:
             return web.json_response({"ok": True, "service": "tg-util-bot"})
 
         async def health(_: web.Request) -> web.Response:
-            return web.json_response({"status": "healthy"})
+            return web.json_response({"status": "healthy"}, headers={
+                "X-App-Release": "queue-index-1", "Cache-Control": "no-store",
+            })
 
         app.router.add_get("/", root)
         app.router.add_get("/health", health)
