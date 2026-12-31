@@ -128,6 +128,16 @@ def _ensure_column(conn: sqlite3.Connection, table: str, column_sql: str):
 
 def init_db():
     conn = get_connection()
+    try:
+        if DATABASE_BACKEND == "turso":
+            # Check actual read access before sending the full DDL pipeline.
+            conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+        _initialize_schema(conn)
+    finally:
+        conn.close()
+
+
+def _initialize_schema(conn):
     if DATABASE_BACKEND == "turso":
         try:
             conn.execute("PRAGMA foreign_keys = ON;")
@@ -912,7 +922,6 @@ def init_db():
         )
 
     conn.commit()
-    conn.close()
 
 
 def create_sqlite_snapshot(destination: Path) -> None:

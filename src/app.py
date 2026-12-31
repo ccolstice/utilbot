@@ -71,6 +71,7 @@ from src.services.reminder_service import reminder_worker, wake_reminders
 from src.services.backup_service import BackupService, backup_worker
 from src.services.google_drive_service import GoogleDriveService
 from src.services.health_server import HealthServer
+from src.services.storage_startup import wait_for_storage
 from src.services.index_service import IndexService
 from src.services.media_service import MediaService
 from src.services.chatgpt_ocr_service import ChatGptOcrService
@@ -4412,10 +4413,7 @@ async def _secretary_account_update(update: dict) -> bool:
 async def main():
     global health_server
     logging.info("Starting BOT_ROLE=%s database=%s", settings.bot_role, DATABASE_BACKEND)
-    init_db()
     run_utilbot = settings.bot_role != "secretary"
-    if run_utilbot:
-        await _restore_pending_media_groups()
     secretary_service = (
         SecretaryService(
             settings,
@@ -4450,6 +4448,20 @@ async def main():
         telethon_readonly_poc.set_notification_sender(secretary_service.send_agent_notification)
         telethon_readonly_poc.set_action_proposal_sender(secretary_service.send_agent_action_proposal)
 
+    health_server = HealthServer(
+        host=settings.host, port=settings.port, bot=bot if run_utilbot else None, settings=settings,
+        secretary_service=secretary_service, agent_service=telethon_readonly_poc,
+    )
+    health_server.status = "starting"
+    await health_server.start()
+    try:
+        await wait_for_storage(health_server, DATABASE_BACKEND, init_db,
+                               _restore_pending_media_groups if run_utilbot else None)
+    except BaseException:
+        await health_server.stop()
+        health_server = None
+        raise
+
     if run_utilbot:
         try:
             webhook = await bot.get_webhook_info()
@@ -4473,14 +4485,9 @@ async def main():
         except Exception:
             logging.exception("Could not configure Telegram command menu")
 
-    health_server = HealthServer(
-        host=settings.host, port=settings.port, bot=bot if run_utilbot else None, settings=settings,
-        secretary_service=secretary_service, agent_service=telethon_readonly_poc,
-    )
-    await health_server.start()
-
     workers = []
     try:
+        health_server.status = "healthy"
         if run_utilbot:
             workers.extend([
                 asyncio.create_task(reminder_worker(bot)),
