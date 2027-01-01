@@ -137,12 +137,16 @@ class SecretaryService:
                  agent_reject_action_handler=None, agent_reaction_candidates_handler=None,
                  agent_reaction_preferences_changed_handler=None,
                  agent_account_feature_validate_handler=None,
-                 agent_account_feature_changed_handler=None, account_update_handler=None):
+                 agent_account_feature_changed_handler=None, account_update_handler=None, ccgram_changed=None):
         self.account_update_handler = account_update_handler
         self.account_location = "в этом чате" if account_update_handler else "в Утилботе"
         self.settings = settings
         self.token = settings.secretary_bot_token
         self.owner_id = settings.secretary_owner_user_id
+        self.ccgram_enabled = False
+        self._ccgram_key = f"ccgram:{self.owner_id}"
+        self._ccgram_changed = ccgram_changed
+        self._ccgram_lock = asyncio.Lock()
         self.base_url = f"https://api.telegram.org/bot{self.token}"
         self.session: aiohttp.ClientSession | None = None
         self.active_mutes: dict[tuple[str, int], float] = {}
@@ -363,15 +367,17 @@ class SecretaryService:
             jobs = conn.execute(
                 "SELECT * FROM secretary_jobs WHERE status='active' ORDER BY next_at"
             ).fetchall()
-            meta = conn.execute(
-                "SELECT value FROM secretary_meta WHERE key='last_update_id'"
-            ).fetchone()
-            return [_row_to_dict(row) for row in jobs], int(meta["value"]) + 1 if meta else None
+            meta = {row["key"]: row["value"] for row in conn.execute(
+                "SELECT key, value FROM secretary_meta WHERE key IN ('last_update_id', ?)", (self._ccgram_key,)
+            ).fetchall()}
+            offset = int(meta["last_update_id"]) + 1 if "last_update_id" in meta else None
+            return [_row_to_dict(row) for row in jobs], offset, meta.get(self._ccgram_key) == "1"
 
-        jobs, offset = await self._db(load)
+        jobs, offset, enabled = await self._db(load)
+        self._apply_ccgram(enabled)
         self.last_history_cleanup = time.time()
         for job in jobs:
-            if job["kind"] == "mute" and job.get("expires_at"):
+            if not enabled and job["kind"] == "mute" and job.get("expires_at"):
                 self.active_mutes[(job["business_connection_id"], int(job["chat_id"]))] = float(job["expires_at"])
         return jobs, offset
 
@@ -616,7 +622,56 @@ class SecretaryService:
             [{"text": "🏠 Меню", "callback_data": "hist:menu"}],
         ])
 
+    def _apply_ccgram(self, enabled: bool) -> None:
+        self.ccgram_enabled = enabled
+        self.pending_quick_action = self.pending_quick_confirmation = None
+        if enabled:
+            self.active_mutes.clear()
+        if self._ccgram_changed:
+            self._ccgram_changed(enabled)
+
+    async def _set_ccgram(self, enabled: bool) -> None:
+        async with self._ccgram_lock:
+            if enabled == self.ccgram_enabled:
+                return
+
+            def save(conn):
+                conn.execute(
+                    "INSERT INTO secretary_meta(key,value) VALUES(?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (self._ccgram_key, "1" if enabled else "0"),
+                )
+                if enabled:
+                    # Preserve promised deletions and edits already in progress.
+                    conn.execute("UPDATE secretary_jobs SET status='done' WHERE status='active' "
+                                 "AND kind IN ('mute','typing','spam')")
+
+            await self._db(save)
+            self._apply_ccgram(enabled)
+
+    async def _ccgram_panel(self, chat_id: int, message_id: int | None = None):
+        if chat_id != self.owner_id:
+            return
+        enabled = self.ccgram_enabled
+        state = "включён" if enabled else "выключен"
+        button = "Вернуть команды боту" if enabled else "Использую c.c.gram"
+        target = "off" if enabled else "on"
+        await self._render_control_panel(chat_id,
+            f"Режим c.c.gram {state}\n\n"
+            "В этом режиме запускай команды через ⋮ → Секретарь в нужном чате. "
+            "Текст с точкой в обычном поле виден собеседнику.\n\n"
+            "Для твоего аккаунта бот перестанет выполнять .type, .typing, .del, .spam, .hack, "
+            ".flip, .tiny, .mute и .unmute. При включении остановятся удаление входящих, "
+            "повторы и индикатор печати на сервере. Уже начатые правки и удаления по таймеру завершатся.\n\n"
+            "ИИ, архив, реакции и другие подключённые аккаунты продолжат работать.", [
+                [{"text": button, "callback_data": f"hist:ccgram:{target}"}],
+                [{"text": "🏠 Меню", "callback_data": "hist:menu"}],
+            ], message_id)
+
     async def _send_dm_help(self, chat_id: int):
+        if self.ccgram_enabled:
+            await self._ccgram_panel(chat_id)
+            return
         await self._render_control_panel(chat_id,
             "Быстрые действия в выбранном чате:\n"
             "Нажми «⚡ Действия» внизу чата — выбери действие, срок и введи текст только там, где он нужен. Перед отправкой бот покажет предпросмотр.\n\n"
@@ -641,7 +696,8 @@ class SecretaryService:
     async def _send_dm_menu(self, chat_id: int, message_id: int | None = None):
         keyboard = [
             [{"text": "🤖 Агент"}, {"text": "💬 Чаты"}],
-            [{"text": "⚡ Действия"}],
+            ([{"text": "📱 c.c.gram"}] if self.ccgram_enabled else
+             [{"text": "⚡ Действия"}, {"text": "📱 c.c.gram"}]),
             [{"text": "🗂 Архив"}, {"text": "🧾 Ошибки"}],
             [{"text": "❔ HELP"}, {"text": "🏠 Меню"}],
         ]
@@ -649,7 +705,8 @@ class SecretaryService:
         if mini_app_url:
             keyboard.insert(0, [{"text": "✨ Панель управления", "web_app": {"url": mini_app_url}}])
         await self._render_control_panel(chat_id,
-            "Секретарь. Выбери раздел кнопками внизу чата.", [], message_id,
+            ("Команды выполняет c.c.gram. В чате нажми ⋮ → Секретарь." if self.ccgram_enabled else
+             "Секретарь. Выбери раздел кнопками внизу чата."), [], message_id,
             reply_markup={
                 "keyboard": keyboard,
                 "resize_keyboard": True,
@@ -666,6 +723,9 @@ class SecretaryService:
         return value if value.startswith("https://") else ""
 
     async def _quick_actions_menu(self, chat_id: int, message_id: int | None = None):
+        if self.ccgram_enabled:
+            await self._ccgram_panel(chat_id)
+            return
         selected = await self._get_session(self.owner_id)
         if not selected:
             await self._render_control_panel(chat_id,
@@ -725,6 +785,9 @@ class SecretaryService:
             ], message_id)
 
     async def _run_quick_action(self, chat_id: int, command_text: str):
+        if self.ccgram_enabled:
+            await self._ccgram_panel(chat_id)
+            return
         selected = await self._get_session(self.owner_id)
         if not selected:
             self.pending_quick_confirmation = None
@@ -1926,6 +1989,9 @@ class SecretaryService:
             elif action == "group_settings" and len(parts) in {3, 4}:
                 await self._agent_group_settings(chat_id, message_id, int(parts[2]), int(parts[3]) if len(parts) == 4 else 0)
             elif action == "group_commands" and len(parts) in {3, 4}:
+                if self.ccgram_enabled:
+                    await self._ccgram_panel(chat_id, message_id)
+                    return
                 peer_id = int(parts[2])
                 page = int(parts[3]) if len(parts) == 4 else 0
                 await self._render_control_panel(chat_id,
@@ -2315,6 +2381,19 @@ class SecretaryService:
             await self._api("answerCallbackQuery", {"callback_query_id": query.get("id")})
             chat_id = int((message.get("chat") or {}).get("id") or self.owner_id)
             message_id = int(message.get("message_id") or 0)
+            if parts[1] == "ccgram":
+                control = message.get("chat") or {}
+                if control.get("type") != "private" or control.get("id") != self.owner_id:
+                    return
+                if callback_data in {"hist:ccgram:on", "hist:ccgram:off"}:
+                    await self._set_ccgram(parts[2] == "on")
+                    await self._send_dm_menu(chat_id, message_id or None)
+                else:
+                    await self._ccgram_panel(chat_id, message_id or None)
+                return
+            if self.ccgram_enabled and parts[1].startswith("quick"):
+                await self._ccgram_panel(chat_id, message_id or None)
+                return
             if parts[1] == "menu":
                 self.pending_quick_action = None
                 self.pending_quick_confirmation = None
@@ -2442,9 +2521,11 @@ class SecretaryService:
             return
         await self._set_session(self.owner_id, target["business_connection_id"], target_id)
         await self._render_control_panel(int((message.get("chat") or {}).get("id") or self.owner_id),
-            f"Выбран чат: {self._chat_label(target)}. Открой быстрые действия или справку.", [
-                [{"text": "⚡ Быстрые действия", "callback_data": "hist:actions"}],
-                [{"text": "❔ Команды", "callback_data": "hist:help"}],
+            f"Выбран чат: {self._chat_label(target)}.", [
+                *([[{"text": "📱 c.c.gram", "callback_data": "hist:ccgram"}]] if self.ccgram_enabled else [
+                    [{"text": "⚡ Быстрые действия", "callback_data": "hist:actions"}],
+                    [{"text": "❔ Команды", "callback_data": "hist:help"}],
+                ]),
                 [{"text": "💬 Выбрать другой чат", "callback_data": "hist:chats"}],
                 [{"text": "🏠 Меню", "callback_data": "hist:menu"}],
             ], int(message.get("message_id") or 0) or None)
@@ -2473,7 +2554,7 @@ class SecretaryService:
         # button echo before rendering the next control panel so the chat does
         # not accumulate navigation labels between Secretary screens.
         if command in {
-            "🤖 агент", "💬 чаты", "⚡ действия", "🗂 архив", "🧾 ошибки", "❔ help", "🏠 меню",
+            "🤖 агент", "💬 чаты", "⚡ действия", "📱 c.c.gram", "🗂 архив", "🧾 ошибки", "❔ help", "🏠 меню",
         }:
             with suppress(Exception):
                 await self._api("deleteMessage", {
@@ -2503,6 +2584,10 @@ class SecretaryService:
         # free-form agent question state, or they would become task prompts.
         if command in {"💬 чаты", "💬 выбрать чат", "/chats"}:
             await self._show_chats(chat_id)
+            return
+        if command in {"📱 c.c.gram", "/ccgram"} or (self.ccgram_enabled and COMMAND_RE.match(text)):
+            self.pending_quick_action = self.pending_quick_confirmation = None
+            await self._ccgram_panel(chat_id)
             return
         if command in {"⚡ действия", "/actions"}:
             self.pending_quick_action = None
@@ -2923,6 +3008,8 @@ class SecretaryService:
 
     async def _execute(self, command_text: str, connection_id: str, chat_id: int, *,
                        source: dict[str, Any] | None, operator_chat_id: int | None = None):
+        if self.ccgram_enabled:
+            return
         match = COMMAND_RE.match(command_text)
         if not match:
             return
@@ -3076,6 +3163,9 @@ class SecretaryService:
     async def _run_job(self, job: dict[str, Any]):
         job_id = job["id"]
         kind = job["kind"]
+        if self.ccgram_enabled and kind in {"mute", "typing", "spam"}:
+            await self._finish_job(job_id)
+            return
         connection_id = job["business_connection_id"]
         chat_id = int(job["chat_id"])
         message_id = int(job["message_id"] or 0)
@@ -3275,6 +3365,7 @@ class SecretaryService:
         for method, data in [
             ("setMyCommands", {"commands": [
                 {"command": "start", "description": "Открыть секретаря"},
+                {"command": "ccgram", "description": "Где выполнять команды чатов"},
                 {"command": "agent", "description": "Secretary Agent"},
                 *([
                     {"command": "pair_device", "description": "Привязать c.c.gram"},

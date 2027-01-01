@@ -4418,6 +4418,7 @@ async def main():
         SecretaryService(
             settings,
             account_update_handler=_secretary_account_update if not run_utilbot else None,
+            ccgram_changed=telethon_readonly_poc.set_ccgram_enabled,
             agent_question_handler=_secretary_agent_question,
             agent_groups_handler=_secretary_agent_groups,
             agent_group_toggle_handler=_secretary_agent_toggle_group,
@@ -4445,6 +4446,8 @@ async def main():
         if settings.secretary_bot_token else None
     )
     if secretary_service:
+        # Do not execute outgoing commands until the poller restores the owner's preference.
+        telethon_readonly_poc.set_ccgram_enabled(True)
         telethon_readonly_poc.set_notification_sender(secretary_service.send_agent_notification)
         telethon_readonly_poc.set_action_proposal_sender(secretary_service.send_agent_action_proposal)
 
