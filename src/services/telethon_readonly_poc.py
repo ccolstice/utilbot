@@ -76,6 +76,7 @@ class TelethonReadonlyPoc:
 
     def __init__(self, settings: Settings, notification_sender=None):
         self._settings = settings
+        self._ccgram_owner = None
         self._notification_sender = notification_sender
         self._action_proposal_sender = None
         self._client: TelegramClient | None = None
@@ -1856,6 +1857,17 @@ class TelethonReadonlyPoc:
                 if not future.done():
                     future.cancel()
 
+    def set_ccgram_enabled(self, enabled: bool) -> None:
+        self._ccgram_owner = self._settings.secretary_owner_user_id if enabled else None
+        if not enabled:
+            return
+        for key in list(self._group_mute_until):
+            if key[0] == self._ccgram_owner:
+                self._group_mute_until.pop(key, None)
+        for key, task in list(self._group_command_tasks.items()):
+            if key[0] == self._ccgram_owner and key[2] == "typing":
+                task.cancel()
+
     def _start_group_command_task(self, peer_id: int, kind: str, coroutine, account_id: int) -> None:
         key = (int(account_id), int(peer_id), kind)
         previous = self._group_command_tasks.pop(key, None)
@@ -1910,6 +1922,8 @@ class TelethonReadonlyPoc:
 
     async def _handle_group_command(self, client: TelegramClient, event: events.NewMessage.Event,
                                     peer_id: int, entity: Any, account_id: int) -> bool:
+        if account_id == self._ccgram_owner:
+            return False
         message = event.message
         raw = str(message.message or "").strip()
         if raw.casefold() in {".help", ".команды"}:
@@ -2020,6 +2034,8 @@ class TelethonReadonlyPoc:
                 return True
             await client.delete_messages(entity, message_id)
             for index in range(count):
+                if account_id == self._ccgram_owner:
+                    break
                 await client.send_message(entity, text, parse_mode=None, link_preview=False)
                 if index + 1 < count:
                     await asyncio.sleep(0.35)
@@ -2282,7 +2298,7 @@ class TelethonReadonlyPoc:
                             int(message.sender_id) if message.sender_id is not None else None
                         )
                         watched_group = peer_id in desired_ids
-                        if watched_group:
+                        if watched_group and account_id != self._ccgram_owner:
                             if await self._apply_group_mute(client, event.chat or entity_by_peer.get(peer_id),
                                                             peer_id, message, account_id):
                                 return
